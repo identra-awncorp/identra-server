@@ -169,6 +169,22 @@ describe('certnet:register signer: transactions', () => {
 
     for (const [name, over, message] of cases) refuses(unsigned(over), INTENT, message, name);
 
+    // The intended DID only: VALUE_2 names did:certnet:local:cc once.
+    const value = (o: object) => Buffer.from(JSON.stringify({ signer: LOCALNET_TEST_ADDRESS, did: 'did:certnet:local:cc', ...o })).toString('base64');
+    const withDid = { ...INTENT, did: 'did:certnet:local:cc' };
+
+    assert.match(account().signTx(unsigned(), withDid), /^[A-Za-z0-9+/]+=*$/);
+    assert.match(account().signTx(unsigned({ messages: [any('/certnet.MsgCreateDid', value({ kid: 'did:certnet:local:cc#key-1' }))] }), withDid), /^[A-Za-z0-9+/]+=*$/, 'its #key-1 URL');
+    for (const [name, v, message] of <Array<[string, string, RegExp]>>[
+      ['another DID beside it', value({ controller: 'did:certnet:local:dd' }), /names another DID than did:certnet:local:cc/],
+      ['ours tucked into a name, another as the subject', value({ did: 'did:certnet:local:dd', name: 'x did:certnet:local:cc' }), /names another DID/],
+      ['a longer DID starting with ours beside it', value({ controller: 'did:certnet:local:ccc' }), /names another DID/],
+      ['another network', value({ x: 'did:certnet:mainnet:cc' }), /names another DID/],
+      ['ours only as a prefix', value({ did: 'did:certnet:local:cc0' }), /does not name did:certnet:local:cc/]
+    ]) {
+      refuses(unsigned({ messages: [any('/certnet.MsgCreateDid', v)] }), { ...withDid, contains: [] }, message, name);
+    }
+
     refuses(unsigned(), { ...INTENT, chainId: '' }, /is not the configured CERTNET_CHAIN_ID/, 'no configured chain id');
     refuses(unsigned(), { ...INTENT, message: 'MsgRegisterIssuer' }, /is not CertNet's MsgRegisterIssuer/, 'another intended message');
     assert.throws(() => account().signTx(unsigned(), { ...INTENT, message: '.*' }), /needs a SignIntent/);

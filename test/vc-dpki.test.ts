@@ -82,6 +82,13 @@ const didOfKey = (pem: string | Buffer) => {
   return `did:certnet:${NETWORK}:${createHash('sha256').update(JSON.stringify({ crv: 'P-256', kty: 'EC', x, y })).digest().subarray(0, 16).toString('hex')}`;
 };
 const requestsSince = (seen: number) => stub.requests.slice(seen).map((q) => `${q.method} ${q.path.split('?')[0]}`);
+/** An UnsignedTxResponse whose one message's value (the stub's UTF-8 JSON) is rewritten by `f`. */
+const rewriteValue = (a: Record<string, unknown>, f: (v: Record<string, any>) => unknown) => {
+  const m = (a.messages as Array<Record<string, string>>)[0]!;
+
+  return { ...a, messages: [{ ...m, value: Buffer.from(JSON.stringify(f(JSON.parse(Buffer.from(m.value!, 'base64').toString())))).toString('base64') }] };
+};
+const ATTACKER_DID = 'did:certnet:local:00ff00ff00ff00ff00ff00ff00ff00ff';
 const sentWrite = (seen: number) => requestsSince(seen).some((r) => r.startsWith('POST'));
 
 before(async () => {
@@ -255,6 +262,9 @@ describe('npm run certnet:register', () => {
       ['bytes without the DID', (a) => ({ ...a, messages: [{ ...firstMessage(a), value: Buffer.from(Buffer.from(firstMessage(a).value as string, 'base64').toString().replace(/did:certnet:local:[0-9a-f]+/g, 'did:certnet:local:00')).toString('base64') }] }), /MsgCreateDid message does not contain did:certnet:local:/],
       ['gas over the cap', (a) => ({ ...a, fee: { amount: [{ denom: 'ucert', amount: '500' }], gas: '2000001' } }), /fee.gas 2000001 is over the cap 2000000/],
       ['a fee over the cap', (a) => ({ ...a, fee: { amount: [{ denom: 'ucert', amount: '1000001' }], gas: '200000' } }), /the fee is over the cap 1000000/],
+      ['an attacker key beside our DID and address', (a) => rewriteValue(a, (v) => ({ ...v, verificationMethods: [{ ...v.verificationMethods[0], publicKeyJwk: { kty: 'EC', crv: 'P-256', x: 'axfR8uEsQkf4vOblY6RA8ncDfYEt6zOg9KE5RdiYwpY', y: 'T-NC4v4af5uO5-tKfA-eFivOM1drMV7Oy7ZAaDe_UfU' } }] })), /MsgCreateDid message does not contain /],
+      ['our key plus a method of another DID', (a) => rewriteValue(a, (v) => ({ ...v, verificationMethods: [...v.verificationMethods, { ...v.verificationMethods[0], controller: `${ATTACKER_DID}#key-1` }] })), /MsgCreateDid message names another DID than did:certnet:local:/],
+      ['a look-alike longer DID beside ours', (a) => rewriteValue(a, (v) => ({ ...v, controller: `${v.did}0` })), /names another DID/],
       ['two fee coins', (a) => ({ ...a, fee: { amount: [{ denom: 'ucert', amount: '500' }, { denom: 'uatom', amount: '1' }], gas: '200000' } }), /the fee has 2 coins/]
     ];
 
@@ -654,7 +664,10 @@ describe('npm run certnet:register -- recognise: the accreditor, test deployment
     const cases: Array<[string, (a: Record<string, unknown>) => unknown, RegExp]> = [
       ['a DID message instead', (a) => ({ ...a, messages: [{ ...first(a), typeUrl: '/stub.certnet.did.v1.MsgCreateDid' }] }), /is not CertNet's MsgRegisterIssuer/],
       ['another issuer', (a) => ({ ...a, messages: [{ ...first(a), value: Buffer.from(Buffer.from(first(a).value!, 'base64').toString().replaceAll(did(), 'did:certnet:local:00')).toString('base64') }] }), /MsgRegisterIssuer message does not contain did:certnet:local:/],
-      ['another chain', (a) => ({ ...a, chainId: 'certnet-mainnet-1' }), /is not the configured CERTNET_CHAIN_ID/]
+      ['another chain', (a) => ({ ...a, chainId: 'certnet-mainnet-1' }), /is not the configured CERTNET_CHAIN_ID/],
+      ['the attacker\'s DID, ours in the display name', (a) => rewriteValue(a, (v) => ({ ...v, issuerDid: ATTACKER_DID, displayName: `${v.displayName} ${v.issuerDid}` })), /MsgRegisterIssuer message names another DID than did:certnet:local:/],
+      ['another display name', (a) => rewriteValue(a, (v) => ({ ...v, displayName: 'Trường Giả' })), /MsgRegisterIssuer message does not contain Trường Mẫu CertNet/],
+      ['another credential type', (a) => rewriteValue(a, (v) => ({ ...v, vcTypes: ['urn:other:type'] })), /MsgRegisterIssuer message does not contain /]
     ];
 
     for (const [name, tamper, message] of cases) {

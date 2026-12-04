@@ -165,8 +165,9 @@ production deployment yet.
   or compromised gateway cannot have the key sign anything else: `chainId` must equal
   `CERTNET_CHAIN_ID` (required whenever the script signs); exactly one message, whose `typeUrl` is
   `/` + dot-separated lowercase package segments of which one is exactly `certnet` +
-  `.MsgCreateDid` (DID step) or `.MsgRegisterIssuer` (recognition); its bytes contain the DID and
-  the signer address (DID step) or the issuer DID (recognition); gas at most 2,000,000 and at
+  `.MsgCreateDid` (DID step) or `.MsgRegisterIssuer` (recognition); its bytes contain the DID, the
+  signer address and the key's `x` and `y` (DID step) or the issuer DID, the display name and
+  the diploma type (recognition), and name no `did:certnet:` DID other than that one; gas at most 2,000,000 and at
   most one fee coin of at most 1,000,000 (deliberate caps, raised in the script's code if a real
   network needs more). Anything else stops with exit 2, nothing signed or sent. It is not in the
   trust list. With DPKI configured but no

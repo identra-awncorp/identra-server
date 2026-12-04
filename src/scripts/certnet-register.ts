@@ -32,7 +32,8 @@
 //   - chainId equal to CERTNET_CHAIN_ID (required before anything is signed; exit 1 without it);
 //   - exactly one message, typeUrl `/` + dot-separated lowercase package segments of which one is
 //     exactly `certnet` + `.MsgCreateDid` (did) or `.MsgRegisterIssuer` (recognise);
-//   - its bytes contain, as UTF-8, the DID and the signer address (did) or the issuer DID (recognise);
+//   - its bytes contain, as UTF-8, the DID, the signer address and the key's x and y (did) or the
+//     issuer DID, the display name and the diploma type (recognise), and name no other did:certnet DID;
 //   - gas at most 2,000,000 and at most one fee coin of at most 1,000,000 (MAX_GAS, MAX_FEE_AMOUNT in
 //     certnet-signer.ts: deliberate caps; raise them knowingly if a real network needs more).
 //
@@ -225,7 +226,7 @@ function refusal(step: string, status: number, json: unknown, account: string, w
  * Prepare (POST `path` with our signerAddress), sign if it is exactly one `message` holding `contains`
  * on CERTNET_CHAIN_ID within the fee caps, broadcast; returns once the chain answered code 0.
  */
-async function writeTx(ctx: Context, account: CertNetAccount, path: string, body: Record<string, unknown>, what: string, message: string, contains: string[]): Promise<void> {
+async function writeTx(ctx: Context, account: CertNetAccount, path: string, body: Record<string, unknown>, what: string, message: string, contains: string[], did: string): Promise<void> {
   if (!ctx.chainId) throw new Stop('set CERTNET_CHAIN_ID (the chain id of the CertNet network) before anything is signed; nothing was sent', 1);
 
   const prepared = await request(ctx, 'POST', path, { signerAddress: account.address, ...body });
@@ -235,7 +236,7 @@ async function writeTx(ctx: Context, account: CertNetAccount, path: string, body
   let txBytes: string;
 
   try {
-    txBytes = account.signTx(prepared.json, { chainId: ctx.chainId, message, contains });
+    txBytes = account.signTx(prepared.json, { chainId: ctx.chainId, message, contains, did });
   } catch (error) {
     if (error instanceof UnsignedTxRefused) throw new Stop(`POST ${path}: the gateway's transaction is not signed: ${error.message}; nothing was sent`, 2);
     throw error;
@@ -357,7 +358,9 @@ async function registerDid(ctx: Context, org: string): Promise<void> {
         { did, network: ctx.certnet.network, verificationMethods: [{ idFragment: FRAGMENT, type: 'JsonWebKey2020', publicKeyJwk, purposes: ['assertionMethod'] }] },
         'create this DID',
         'MsgCreateDid',
-        [did, account.address]
+        // The key as the message carries it (the fake gateway and the stub: the JWK's base64url x and y).
+        [did, account.address, publicKeyJwk.x, publicKeyJwk.y],
+        did
       );
       answer = await readBack(ctx, didPath);
     } else if (existing.status === 410) {
@@ -414,7 +417,7 @@ async function recognise(ctx: Context, org: string, displayName: string): Promis
     const accreditor = accountOf(keyFile, 'CERTNET_ACCREDITOR_KEY_FILE');
 
     console.log(`certnet:register: ${org}: recording the recognition of ${did}, signed by ${accreditor.address}`);
-    await writeTx(ctx, accreditor, '/v1/trust-registry/issuers', { issuerDid: did, displayName, vcTypes: [VCT.diploma], scopes: ['education'] }, 'record issuers in the trust registry', 'MsgRegisterIssuer', [did]);
+    await writeTx(ctx, accreditor, '/v1/trust-registry/issuers', { issuerDid: did, displayName, vcTypes: [VCT.diploma], scopes: ['education'] }, 'record issuers in the trust registry', 'MsgRegisterIssuer', [did, displayName, VCT.diploma], did);
     await readBack(ctx, recordPath);
     outcome = 'recognised';
   } else if (existing.status === 200) {
@@ -458,7 +461,8 @@ Only messages in protobuf-Any JSON form { typeUrl, value: base64 } are signed: c
   \`messages\` and CertNet's protobuf message definitions are not in its package; any other form stops, nothing signed.
 Only what was asked for is signed, anything else stops (exit 2), nothing signed: chainId = CERTNET_CHAIN_ID; exactly one
   message, typeUrl /<lowercase package with a segment exactly "certnet">.MsgCreateDid (did) or .MsgRegisterIssuer
-  (recognise), its bytes holding the DID and signer address (did) or the issuer DID (recognise); gas <= ${MAX_GAS}
+  (recognise), its bytes holding the DID, signer address and key x/y (did) or the issuer DID, display name and
+  diploma type (recognise) and naming no other did:certnet DID; gas <= ${MAX_GAS}
   and at most one fee coin of amount <= ${MAX_FEE_AMOUNT} (deliberate caps in certnet-signer.ts).`;
 
 async function main(): Promise<void> {

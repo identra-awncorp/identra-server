@@ -19,7 +19,9 @@
 // compromised gateway cannot have this key sign another transaction: the chain id must be the
 // configured one; exactly one message, whose typeUrl is `/` + dot-separated lowercase package segments
 // of which one is exactly `certnet` + `.` + the intended message name (CertNet's real package path is
-// not in the contract); its bytes must contain the intended values (UTF-8); gas at most MAX_GAS and at
+// not in the contract); its bytes must contain the intended values (UTF-8) and name no `did:certnet:`
+// DID other than the intended one (a run of DID characters after `did:certnet:` must be exactly it,
+// so `<did>#key-1` passes); gas at most MAX_GAS and at
 // most one fee coin of at most MAX_FEE_AMOUNT. The caps are deliberate: an operator raises them
 // knowingly if a real network ever needs more.
 import { secp256k1 } from '@noble/curves/secp256k1.js';
@@ -50,7 +52,11 @@ export interface SignIntent {
   message: string;
   /** Values the message bytes must contain as UTF-8 (e.g. the DID, the signer address). */
   contains: readonly string[];
+  /** The only did:certnet DID the message may name (also required in it); unset: not checked. */
+  did?: string;
 }
+
+const DID_IN_BYTES = /did:certnet:[A-Za-z0-9._%:-]*/g;
 
 /** `/` + lowercase package segments, one of them exactly `certnet`, + `.` + name; nothing looser. */
 const typeUrlPattern = (name: string) => new RegExp(`^/(?:${PACKAGE_SEGMENT}\\.)*certnet\\.(?:${PACKAGE_SEGMENT}\\.)*${name}$`);
@@ -190,6 +196,14 @@ function checkIntent(tx: UnsignedTx, intent: SignIntent): UnsignedTx {
 
   for (const expected of intent.contains) {
     if (!bytes.includes(Buffer.from(expected, 'utf8'))) throw new UnsignedTxRefused(`the ${intent.message} message does not contain ${expected}`);
+  }
+
+  if (intent.did !== undefined) {
+    // latin1: one character per byte, so arbitrary protobuf bytes never fail to decode.
+    const named = bytes.toString('latin1').match(DID_IN_BYTES) ?? ([] as string[]);
+
+    if (!named.includes(intent.did)) throw new UnsignedTxRefused(`the ${intent.message} message does not name ${intent.did}`);
+    if (named.some((d) => d !== intent.did)) throw new UnsignedTxRefused(`the ${intent.message} message names another DID than ${intent.did}`);
   }
 
   if (tx.fee.gas > MAX_GAS) throw new UnsignedTxRefused(`fee.gas ${tx.fee.gas} is over the cap ${MAX_GAS}`);
