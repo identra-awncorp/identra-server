@@ -108,6 +108,7 @@ loaded by the server, and `/v1/health` is as before (no `dpki` member).
 | `CERTNET_GATEWAY_URL` | The gateway's https origin, optional path prefix (the API is under `<url>/v1`), e.g. `https://gateway.certnet.example`. Trusted configuration: its answers are unsigned. |
 | `CERTNET_NETWORK` | `local`, `testnet` or `mainnet`: only DIDs of this network are accepted. `local` is refused in production (`NODE_ENV` or `IDENTRA_DEPLOYMENT` = `production`, exactly; the `IDENTRA_DEPLOYMENT` rule above applies with or without CertNet): a local network's Root Authority, and so who may write its trust registry, is whoever runs it, so a verifier pointed at one would accept anyone's diplomas. |
 | `CERTNET_GATEWAY_LOCAL_URL` | Development and tests only (refused in production, `NODE_ENV` or `IDENTRA_DEPLOYMENT` = `production`): `http://127.0.0.1:<port>` or `http://localhost:<port>`, where requests for the gateway origin are sent (a localnet gateway on `:8000`, or the fake one). |
+| `CERTNET_CHAIN_ID` | `npm run certnet:register` only, required whenever it signs: the chain id of `CERTNET_NETWORK`'s chain. It signs nothing for another chain id (docs/vc-api.md §4 lists what else it refuses). The server does not read it. |
 
 Only the DID resolver and the trust-registry client reach the gateway, through a fetch limited to
 that origin and path prefix (5 s, 64 KB, no redirects) and read-only: it sends only `GET

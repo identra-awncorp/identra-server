@@ -6,7 +6,7 @@ import { readdirSync, readFileSync } from 'node:fs';
 import { join, relative } from 'node:path';
 import { describe, it } from 'node:test';
 
-import { addressOf, readAccount, UnsignedTxRefused } from '../src/scripts/certnet-signer';
+import { addressOf, MAX_FEE_AMOUNT, MAX_GAS, readAccount, UnsignedTxRefused, type SignIntent } from '../src/scripts/certnet-signer';
 
 // CertNet's PUBLISHED localnet test wallet (docs/certnet/spec-2026-12-03/2-test-vectors.md section 4):
 // a well-known BIP-39 test mnemonic with no value anywhere; not a secret.
@@ -48,6 +48,11 @@ const KNOWN = [
 
 const HALF_N = 0x7fffffffffffffffffffffffffffffff5d576e7357a4501ddfe92f46681b20a0n;
 const account = () => readAccount(`${LOCALNET_TEST_MNEMONIC}\n`);
+/** What certnet:register states for VALUE_2 (create DID did:certnet:local:cc by the localnet account). */
+const INTENT: SignIntent = { chainId: 'certnet-fake-local', message: 'MsgCreateDid', contains: ['did:certnet:local:cc', LOCALNET_TEST_ADDRESS] };
+const any = (typeUrl: string, value = VALUE_2) => ({ typeUrl, value });
+const refuses = (u: unknown, intent: SignIntent, message: RegExp, name = JSON.stringify(u)) =>
+  assert.throws(() => account().signTx(u, intent), (e: Error) => e instanceof UnsignedTxRefused && message.test(e.message), name);
 
 describe('certnet:register signer: accounts', () => {
   it('the documented localnet mnemonic derives the documented address (m/44\'/118\'/0\'/0/0, prefix certnet)', () => {
@@ -74,12 +79,12 @@ describe('certnet:register signer: accounts', () => {
 
 describe('certnet:register signer: transactions', () => {
   it('signs the known-answer UnsignedTxResponses into exactly the bytes the cosmjs-based fake accepted', () => {
-    for (const { unsigned: u, txBytes } of KNOWN) assert.equal(account().signTx(u), txBytes);
+    for (const { unsigned: u, txBytes } of KNOWN) assert.equal(account().signTx(u, { ...INTENT, contains: [LOCALNET_TEST_ADDRESS] }), txBytes);
   });
 
   it('every signature is low-S (64 signatures over different sequences)', () => {
     for (let s = 0; s < 64; s += 1) {
-      const raw = Buffer.from(account().signTx(unsigned({ sequence: String(s) })), 'base64');
+      const raw = Buffer.from(account().signTx(unsigned({ sequence: String(s) }), INTENT), 'base64');
       // TxRaw ends with field 3: tag 0x1a, length 64, r || s.
       const signature = raw.subarray(raw.length - 64);
 
@@ -89,10 +94,10 @@ describe('certnet:register signer: transactions', () => {
   });
 
   it('the chain id, account number and sequence are signed: changing any one changes the bytes', () => {
-    const base = account().signTx(unsigned());
+    const base = account().signTx(unsigned(), INTENT);
 
     for (const over of [{ chainId: 'certnet-fake-locaL' }, { accountNumber: '2' }, { sequence: '2' }, { accountNumber: '18446744073709551615' }]) {
-      assert.notEqual(account().signTx(unsigned(over)), base, JSON.stringify(over));
+      assert.notEqual(account().signTx(unsigned(over), { ...INTENT, chainId: over.chainId ?? INTENT.chainId }), base, JSON.stringify(over));
     }
   });
 
@@ -111,7 +116,7 @@ describe('certnet:register signer: transactions', () => {
     ];
 
     for (const form of forms) {
-      assert.throws(() => account().signTx(unsigned({ messages: [{ typeUrl: '/fake.certnet.did.v1.MsgCreateDid', value: VALUE_2 }, form] })), (e: Error) =>
+      assert.throws(() => account().signTx(unsigned({ messages: [{ typeUrl: '/fake.certnet.did.v1.MsgCreateDid', value: VALUE_2 }, form] }), INTENT), (e: Error) =>
         e instanceof UnsignedTxRefused && /messages\[1\] is not in protobuf-Any JSON form.*CertNet's protobuf message definitions/.test(e.message), JSON.stringify(form));
     }
   });
@@ -133,8 +138,64 @@ describe('certnet:register signer: transactions', () => {
     ];
 
     for (const [over, message] of cases) {
-      assert.throws(() => account().signTx(unsigned(over)), (e: Error) => e instanceof UnsignedTxRefused && message.test(e.message), JSON.stringify(over));
+      assert.throws(() => account().signTx(unsigned(over), INTENT), (e: Error) => e instanceof UnsignedTxRefused && message.test(e.message), JSON.stringify(over));
     }
+  });
+
+  it('signs only what the caller intends: the configured chain id, exactly one message of the intended type holding the intended values, within the fee caps', () => {
+    const cases: Array<[string, Record<string, unknown>, RegExp]> = [
+      ['an extra message', { messages: [any('/fake.certnet.did.v1.MsgCreateDid'), any('/cosmos.bank.v1beta1.MsgSend')] }, /2 messages; exactly one \(MsgCreateDid\)/],
+      ['the same message twice', { messages: [any('/fake.certnet.did.v1.MsgCreateDid'), any('/fake.certnet.did.v1.MsgCreateDid')] }, /2 messages/],
+      ['a bank send', { messages: [any('/cosmos.bank.v1beta1.MsgSend')] }, /message type "\/cosmos.bank.v1beta1.MsgSend" is not CertNet's MsgCreateDid/],
+      ['another CertNet message', { messages: [any('/fake.certnet.did.v1.MsgAddVerificationMethod')] }, /is not CertNet's MsgCreateDid/],
+      ['the issuer message for a DID', { messages: [any('/fake.certnet.trust.v1.MsgRegisterIssuer')] }, /is not CertNet's MsgCreateDid/],
+      ['a look-alike package', { messages: [any('/evilcertnet.x.MsgCreateDid')] }, /is not CertNet's/],
+      ['a look-alike package suffix', { messages: [any('/certnetx.did.MsgCreateDid')] }, /is not CertNet's/],
+      ['a look-alike name', { messages: [any('/certnet.x.MsgCreateDidX')] }, /is not CertNet's/],
+      ['a look-alike name prefix', { messages: [any('/certnet.x.XMsgCreateDid')] }, /is not CertNet's/],
+      ['an upper-case package', { messages: [any('/Certnet.did.MsgCreateDid')] }, /is not CertNet's/],
+      ['an empty segment', { messages: [any('/certnet..MsgCreateDid')] }, /is not CertNet's/],
+      ['a slash in the package', { messages: [any('/x/certnet.MsgCreateDid')] }, /is not CertNet's/],
+      ['no package', { messages: [any('/MsgCreateDid')] }, /is not CertNet's/],
+      ['another chain', { chainId: 'certnet-mainnet-1' }, /chainId "certnet-mainnet-1" is not the configured CERTNET_CHAIN_ID "certnet-fake-local"/],
+      ['bytes without the DID', { messages: [any('/fake.certnet.did.v1.MsgCreateDid', VALUE_1)] }, /does not contain did:certnet:local:cc/],
+      ['bytes without the signer', { messages: [any('/fake.certnet.did.v1.MsgCreateDid', Buffer.from('{"did":"did:certnet:local:cc"}').toString('base64'))] }, /does not contain certnet19rl4/],
+      ['gas over the cap', { fee: { amount: [{ denom: 'ucert', amount: '500' }], gas: String(MAX_GAS + 1n) } }, /fee.gas 2000001 is over the cap 2000000/],
+      ['gas 2^64-1', { fee: { amount: [{ denom: 'ucert', amount: '500' }], gas: '18446744073709551615' } }, /over the cap/],
+      ['a fee over the cap', { fee: { amount: [{ denom: 'ucert', amount: String(MAX_FEE_AMOUNT + 1n) }], gas: '200000' } }, /the fee is over the cap 1000000/],
+      ['a fee of 20 digits', { fee: { amount: [{ denom: 'ucert', amount: '99999999999999999999' }], gas: '200000' } }, /the fee is over the cap/],
+      ['two fee coins', { fee: { amount: [{ denom: 'ucert', amount: '1' }, { denom: 'uother', amount: '1' }], gas: '200000' } }, /the fee has 2 coins; at most one/]
+    ];
+
+    for (const [name, over, message] of cases) refuses(unsigned(over), INTENT, message, name);
+
+    refuses(unsigned(), { ...INTENT, chainId: '' }, /is not the configured CERTNET_CHAIN_ID/, 'no configured chain id');
+    refuses(unsigned(), { ...INTENT, message: 'MsgRegisterIssuer' }, /is not CertNet's MsgRegisterIssuer/, 'another intended message');
+    assert.throws(() => account().signTx(unsigned(), { ...INTENT, message: '.*' }), /needs a SignIntent/);
+
+    // At the limits, and the type URL forms the rule admits: signed.
+    for (const over of [
+      { fee: { amount: [{ denom: 'ucert', amount: String(MAX_FEE_AMOUNT) }], gas: String(MAX_GAS) } },
+      { fee: { amount: [], gas: '0' } },
+      { messages: [any('/certnet.MsgCreateDid')] },
+      { messages: [any('/certnet.did.v1.MsgCreateDid')] },
+      { messages: [any('/a_b.certnet.c1.MsgCreateDid')] }
+    ]) {
+      assert.match(account().signTx(unsigned(over), INTENT), /^[A-Za-z0-9+/]+=*$/, JSON.stringify(over));
+    }
+  });
+
+  it('the reviewer\'s transaction (a bank send and a controller change beside the DID, mainnet, a draining fee) is refused', () => {
+    const evil = unsigned({
+      chainId: 'certnet-mainnet-1',
+      fee: { amount: [{ denom: 'ucert', amount: '99999999999999999999' }], gas: '18446744073709551615' },
+      messages: [any('/certnet.did.v1.MsgCreateDid'), any('/cosmos.bank.v1beta1.MsgSend'), any('/certnet.did.v1.MsgUpdateController')]
+    });
+
+    refuses(evil, INTENT, /chainId/);
+    // Each defence alone: the chain id right, then also one message, then also the type.
+    refuses({ ...evil, chainId: INTENT.chainId }, INTENT, /3 messages/);
+    refuses({ ...evil, chainId: INTENT.chainId, messages: [any('/certnet.did.v1.MsgCreateDid')] }, INTENT, /fee.gas .* over the cap/);
   });
 });
 

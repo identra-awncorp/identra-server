@@ -21,13 +21,13 @@ import { readAccount } from '../src/scripts/certnet-signer';
 import { ISSUERS, IssuerRegistry } from '../src/vc/issuers';
 import { CLOCK, PKI, Pki, vcProviders } from '../src/vc/vc.providers';
 import { call, LOCAL, login, newOffer, newWallet, nodeFetch, ORIGIN, PORT } from './e2e-world';
-import { GATEWAY, NETWORK, startStubGateway, StubGateway } from './certnet-stub';
+import { CHAIN_ID, GATEWAY, NETWORK, startStubGateway, StubGateway } from './certnet-stub';
 import { copiedKeysDir, createTestApp, portalPasswordOf, PROVISION_ENV, randomIp, TEST_REGISTRAR_PASSWORD, TEST_REGISTRAR_PASSWORD_CERTNET, uniqueIp } from './helpers';
 
 const STUB_PORT = 47450;
 const DID_ISSUER = 'truong-mau-certnet';
 const DISPLAY_NAME = 'Trường Mẫu CertNet (DEMO)';
-const DPKI_ENV = { CERTNET_GATEWAY_URL: GATEWAY, CERTNET_NETWORK: NETWORK, CERTNET_GATEWAY_LOCAL_URL: `http://127.0.0.1:${STUB_PORT}` };
+const DPKI_ENV = { CERTNET_GATEWAY_URL: GATEWAY, CERTNET_NETWORK: NETWORK, CERTNET_GATEWAY_LOCAL_URL: `http://127.0.0.1:${STUB_PORT}`, CERTNET_CHAIN_ID: CHAIN_ID };
 const SCRIPT = join(__dirname, '../src/scripts/certnet-register.js');
 // CertNet's PUBLISHED localnet test wallet (2-test-vectors.md section 4): a well-known test mnemonic, not a secret.
 const LOCALNET_TEST_MNEMONIC = 'abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about';
@@ -245,7 +245,17 @@ describe('npm run certnet:register', () => {
       ['another signerAddress', (a) => ({ ...a, signerAddress: ACCREDITOR.address }), /signerAddress is not this account/],
       ['mode', (a) => ({ ...a, mode: 'custodial' }), /mode is not non_custodial/],
       ['no message', (a) => ({ ...a, messages: [] }), /no message/],
-      ['accountNumber as a number', (a) => ({ ...a, accountNumber: Number(a.accountNumber) }), /accountNumber is not a uint64 decimal string/]
+      ['accountNumber as a number', (a) => ({ ...a, accountNumber: Number(a.accountNumber) }), /accountNumber is not a uint64 decimal string/],
+      // Not what the script asked for (a malicious or compromised gateway).
+      ['an extra message', (a) => ({ ...a, messages: [firstMessage(a), { ...firstMessage(a), typeUrl: '/cosmos.bank.v1beta1.MsgSend' }] }), /2 messages; exactly one \(MsgCreateDid\)/],
+      ['a bank send instead', (a) => ({ ...a, messages: [{ ...firstMessage(a), typeUrl: '/cosmos.bank.v1beta1.MsgSend' }] }), /is not CertNet's MsgCreateDid/],
+      ['a look-alike package', (a) => ({ ...a, messages: [{ ...firstMessage(a), typeUrl: '/evilcertnet.x.MsgCreateDid' }] }), /is not CertNet's MsgCreateDid/],
+      ['a look-alike name', (a) => ({ ...a, messages: [{ ...firstMessage(a), typeUrl: '/certnet.x.MsgCreateDidX' }] }), /is not CertNet's MsgCreateDid/],
+      ['another chain', (a) => ({ ...a, chainId: 'certnet-mainnet-1' }), /chainId "certnet-mainnet-1" is not the configured CERTNET_CHAIN_ID/],
+      ['bytes without the DID', (a) => ({ ...a, messages: [{ ...firstMessage(a), value: Buffer.from(Buffer.from(firstMessage(a).value as string, 'base64').toString().replace(/did:certnet:local:[0-9a-f]+/g, 'did:certnet:local:00')).toString('base64') }] }), /MsgCreateDid message does not contain did:certnet:local:/],
+      ['gas over the cap', (a) => ({ ...a, fee: { amount: [{ denom: 'ucert', amount: '500' }], gas: '2000001' } }), /fee.gas 2000001 is over the cap 2000000/],
+      ['a fee over the cap', (a) => ({ ...a, fee: { amount: [{ denom: 'ucert', amount: '1000001' }], gas: '200000' } }), /the fee is over the cap 1000000/],
+      ['two fee coins', (a) => ({ ...a, fee: { amount: [{ denom: 'ucert', amount: '500' }, { denom: 'uatom', amount: '1' }], gas: '200000' } }), /the fee has 2 coins/]
     ];
 
     for (const [name, tamper, message] of cases) {
@@ -261,6 +271,22 @@ describe('npm run certnet:register', () => {
       assert.ok(!requestsSince(seen).includes('POST /v1/tx/broadcast'), `${name}: nothing broadcast`);
       assert.ok(!existsSync(join(didFiles(dir), 'did.json')), name);
     }
+  });
+
+  it('without CERTNET_CHAIN_ID nothing is signed (exit 1, nothing written to CertNet); a malformed one is refused before any request', async () => {
+    const dir = keysCopy('no-chain-id');
+    let seen = stub.requests.length;
+    const r = await register({ IDENTRA_KEYS_DIR: dir, CERTNET_CHAIN_ID: '' }, 'did');
+
+    assert.deepEqual([r.code, /set CERTNET_CHAIN_ID .*before anything is signed/.test(r.out)], [1, true], r.out);
+    assert.equal(sentWrite(seen), false);
+    assert.ok(!existsSync(join(didFiles(dir), 'did.json')));
+
+    seen = stub.requests.length;
+    const bad = await register({ IDENTRA_KEYS_DIR: dir, CERTNET_CHAIN_ID: 'certnet local' }, 'did');
+
+    assert.deepEqual([bad.code, /CERTNET_CHAIN_ID is not a chain id/.test(bad.out)], [1, true], bad.out);
+    assert.equal(stub.requests.length, seen);
   });
 
   it('the gateway\'s refusals are named for the operator (exit 2), and a broadcast the chain did not accept (code ≠ 0) writes nothing', async (t) => {
@@ -614,6 +640,33 @@ describe('npm run certnet:register -- recognise: the accreditor, test deployment
     }
 
     assert.equal(stub.requests.length, seen);
+  });
+
+  it('recognise signs only MsgRegisterIssuer of this DID on CERTNET_CHAIN_ID: anything else exit 2, nothing broadcast or recorded', async (t) => {
+    const original = stub.trust.get(did())!;
+
+    t.after(() => {
+      stub.trust.set(did(), original);
+      stub.tamperPrepare = undefined;
+    });
+    stub.trust.delete(did());
+    const first = (a: Record<string, unknown>) => (a.messages as Array<Record<string, string>>)[0]!;
+    const cases: Array<[string, (a: Record<string, unknown>) => unknown, RegExp]> = [
+      ['a DID message instead', (a) => ({ ...a, messages: [{ ...first(a), typeUrl: '/stub.certnet.did.v1.MsgCreateDid' }] }), /is not CertNet's MsgRegisterIssuer/],
+      ['another issuer', (a) => ({ ...a, messages: [{ ...first(a), value: Buffer.from(Buffer.from(first(a).value!, 'base64').toString().replaceAll(did(), 'did:certnet:local:00')).toString('base64') }] }), /MsgRegisterIssuer message does not contain did:certnet:local:/],
+      ['another chain', (a) => ({ ...a, chainId: 'certnet-mainnet-1' }), /is not the configured CERTNET_CHAIN_ID/]
+    ];
+
+    for (const [name, tamper, message] of cases) {
+      stub.tamperPrepare = tamper as (a: Record<string, unknown>) => unknown;
+      const seen = stub.requests.length;
+      const r = await register({ IDENTRA_KEYS_DIR: dir() }, 'recognise');
+
+      assert.equal(r.code, 2, `${name}: ${r.out}`);
+      assert.match(r.out, message, name);
+      assert.ok(!requestsSince(seen).includes('POST /v1/tx/broadcast'), `${name}: nothing broadcast`);
+      assert.equal(stub.trust.has(did()), false, name);
+    }
   });
 
   it('the accreditor\'s key file: required, mode 600, and an account the registry does not allow is named (exit 2); nothing recorded', async (t) => {

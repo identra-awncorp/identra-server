@@ -12,8 +12,16 @@
 // Known gap of the contract: it says only that `messages` is "an array of objects", and CertNet's
 // protobuf definitions are not in the package. Only messages in protobuf-Any JSON form
 // `{ "typeUrl": string, "value": "<base64>" }` are signed, `value` taken as opaque bytes; any other
-// form is refused, never guessed. The script cannot read what such a message says: the read-back
-// after the broadcast is what checks the outcome.
+// form is refused, never guessed. The script cannot decode such a message: the read-back after the
+// broadcast is what checks the outcome.
+//
+// The caller states what it means to sign (SignIntent) and anything else is refused, so a malicious or
+// compromised gateway cannot have this key sign another transaction: the chain id must be the
+// configured one; exactly one message, whose typeUrl is `/` + dot-separated lowercase package segments
+// of which one is exactly `certnet` + `.` + the intended message name (CertNet's real package path is
+// not in the contract); its bytes must contain the intended values (UTF-8); gas at most MAX_GAS and at
+// most one fee coin of at most MAX_FEE_AMOUNT. The caps are deliberate: an operator raises them
+// knowingly if a real network ever needs more.
 import { secp256k1 } from '@noble/curves/secp256k1.js';
 import { ripemd160 } from '@noble/hashes/legacy.js';
 import { sha256 } from '@noble/hashes/sha2.js';
@@ -27,14 +35,33 @@ const HD_PATH = "m/44'/118'/0'/0/0";
 const SECP256K1_PUBKEY = '/cosmos.crypto.secp256k1.PubKey';
 const SIGN_MODE_DIRECT = 1n;
 const UINT64_MAX = (1n << 64n) - 1n;
+/** Highest gas limit signed. */
+export const MAX_GAS = 2_000_000n;
+/** Highest fee signed, in the fee coin's base unit (whatever its denom). */
+export const MAX_FEE_AMOUNT = 1_000_000n;
+const MESSAGE_NAME = /^Msg[A-Z][A-Za-z0-9]*$/;
+const PACKAGE_SEGMENT = '[a-z][a-z0-9_]*';
+
+/** What the caller means to sign; signTx refuses any other transaction. */
+export interface SignIntent {
+  /** The configured chain id (CERTNET_CHAIN_ID). */
+  chainId: string;
+  /** The one message's name, e.g. `MsgCreateDid`. */
+  message: string;
+  /** Values the message bytes must contain as UTF-8 (e.g. the DID, the signer address). */
+  contains: readonly string[];
+}
+
+/** `/` + lowercase package segments, one of them exactly `certnet`, + `.` + name; nothing looser. */
+const typeUrlPattern = (name: string) => new RegExp(`^/(?:${PACKAGE_SEGMENT}\\.)*certnet\\.(?:${PACKAGE_SEGMENT}\\.)*${name}$`);
 
 /** An UnsignedTxResponse this module will not sign; the message says why (never key material). */
 export class UnsignedTxRefused extends Error {}
 
 export interface CertNetAccount {
   readonly address: string;
-  /** base64 TxRaw of `unsigned` signed by this account; UnsignedTxRefused when it is not signable. */
-  signTx(unsigned: unknown): string;
+  /** base64 TxRaw of `unsigned` signed by this account; UnsignedTxRefused when it is not signable or not `intent`. */
+  signTx(unsigned: unknown, intent: SignIntent): string;
 }
 
 /** A new 24-word English mnemonic (256 bits), for a new account file. */
@@ -70,8 +97,8 @@ export function readAccount(text: string): CertNetAccount {
 
   return {
     address,
-    signTx(unsigned) {
-      const tx = checkUnsignedTx(unsigned, address);
+    signTx(unsigned, intent) {
+      const tx = checkIntent(checkUnsignedTx(unsigned, address), intent);
       const bodyBytes = message(...tx.messages.map((m) => bytesField(1, message(stringField(1, m.typeUrl), bytesField(2, m.value)))));
       const signerInfo = message(
         bytesField(1, message(stringField(1, SECP256K1_PUBKEY), bytesField(2, message(bytesField(1, publicKey))))),
@@ -146,6 +173,30 @@ function checkUnsignedTx(u: unknown, address: string): UnsignedTx {
     fee: { amount, gas: uint64(fee.gas, 'fee.gas') },
     messages
   };
+}
+
+/** `tx` when it is exactly what `intent` states, else UnsignedTxRefused. */
+function checkIntent(tx: UnsignedTx, intent: SignIntent): UnsignedTx {
+  // A JavaScript caller may omit the intent: never sign then.
+  if (typeof intent?.message !== 'string' || !MESSAGE_NAME.test(intent.message)) throw new Error('signTx needs a SignIntent whose message is a message name (MsgCreateDid, ...)');
+  if (!intent.chainId || tx.chainId !== intent.chainId) throw new UnsignedTxRefused(`chainId ${JSON.stringify(tx.chainId)} is not the configured CERTNET_CHAIN_ID ${JSON.stringify(intent.chainId)}`);
+  if (tx.messages.length !== 1) throw new UnsignedTxRefused(`the transaction has ${tx.messages.length} messages; exactly one (${intent.message}) is signed`);
+
+  const [{ typeUrl, value }] = tx.messages as [UnsignedTx['messages'][number]];
+
+  if (!typeUrlPattern(intent.message).test(typeUrl)) throw new UnsignedTxRefused(`the message type ${JSON.stringify(typeUrl)} is not CertNet's ${intent.message}`);
+
+  const bytes = Buffer.from(value);
+
+  for (const expected of intent.contains) {
+    if (!bytes.includes(Buffer.from(expected, 'utf8'))) throw new UnsignedTxRefused(`the ${intent.message} message does not contain ${expected}`);
+  }
+
+  if (tx.fee.gas > MAX_GAS) throw new UnsignedTxRefused(`fee.gas ${tx.fee.gas} is over the cap ${MAX_GAS}`);
+  if (tx.fee.amount.length > 1) throw new UnsignedTxRefused(`the fee has ${tx.fee.amount.length} coins; at most one is signed`);
+  if (tx.fee.amount.some((c) => BigInt(c.amount) > MAX_FEE_AMOUNT)) throw new UnsignedTxRefused(`the fee is over the cap ${MAX_FEE_AMOUNT}`);
+
+  return tx;
 }
 
 // ---- protobuf, the four messages' needs only: varint (wire type 0) and length-delimited (2) ----

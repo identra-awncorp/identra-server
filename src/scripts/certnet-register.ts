@@ -26,10 +26,18 @@
 //
 // Only messages in protobuf-Any JSON form { typeUrl, value: base64 } are signed (the contract does not
 // define `messages`, and CertNet's protobuf definitions are not in its package); any other form stops
-// with exit 2, nothing signed. The script cannot read what such a message says; the read-back is
-// what checks the outcome.
+// with exit 2, nothing signed. The script cannot decode such a message; the read-back is what checks
+// the outcome. It signs only what it asked for, so a malicious or compromised gateway cannot make it
+// sign anything else; otherwise exit 2, nothing signed or sent:
+//   - chainId equal to CERTNET_CHAIN_ID (required before anything is signed; exit 1 without it);
+//   - exactly one message, typeUrl `/` + dot-separated lowercase package segments of which one is
+//     exactly `certnet` + `.MsgCreateDid` (did) or `.MsgRegisterIssuer` (recognise);
+//   - its bytes contain, as UTF-8, the DID and the signer address (did) or the issuer DID (recognise);
+//   - gas at most 2,000,000 and at most one fee coin of at most 1,000,000 (MAX_GAS, MAX_FEE_AMOUNT in
+//     certnet-signer.ts: deliberate caps; raise them knowingly if a real network needs more).
 //
-// Needs IDENTRA_KEYS_DIR, CERTNET_GATEWAY_URL and CERTNET_NETWORK (CERTNET_GATEWAY_LOCAL_URL outside
+// Needs IDENTRA_KEYS_DIR, CERTNET_GATEWAY_URL, CERTNET_NETWORK, CERTNET_CHAIN_ID when it signs (the
+// chain id of CERTNET_NETWORK's chain, e.g. what the gateway's operator publishes) (CERTNET_GATEWAY_LOCAL_URL outside
 // production; production, NODE_ENV or IDENTRA_DEPLOYMENT, refuses it and the `local` network). Every
 // local check (the organisation directory is no link and not writable by group or others, no X.509
 // issuing files beside the DID files, existing key files are regular files with mode 600 holding a
@@ -52,7 +60,7 @@ import { createFileKeyStore } from '@identra/sdk-server';
 import { certnetConfig, CertNetConfig } from '../config/env.validation';
 import { createGatewayFetch } from '../vc/gateway-fetch';
 import { HOSTED_ISSUERS } from '../vc/hosted-issuers';
-import { newAccountSecret, readAccount, UnsignedTxRefused, type CertNetAccount } from './certnet-signer';
+import { MAX_FEE_AMOUNT, MAX_GAS, newAccountSecret, readAccount, UnsignedTxRefused, type CertNetAccount } from './certnet-signer';
 
 const FRAGMENT = 'key-1';
 const ACCOUNT_FILE = 'certnet-account.key';
@@ -77,6 +85,8 @@ interface Context {
   keysDir: string;
   certnet: CertNetConfig;
   fetch: HttpFetch;
+  /** CERTNET_CHAIN_ID: the only chain id signed for; required by writeTx. */
+  chainId: string | undefined;
   /** NODE_ENV or IDENTRA_DEPLOYMENT is production (certnetConfig refused any other spelling). */
   production: boolean;
 }
@@ -211,8 +221,13 @@ function refusal(step: string, status: number, json: unknown, account: string, w
   return new Stop(`${step}: ${why}`, 2);
 }
 
-/** Prepare (POST `path` with our signerAddress), sign, broadcast; returns once the chain answered code 0. */
-async function writeTx(ctx: Context, account: CertNetAccount, path: string, body: Record<string, unknown>, what: string): Promise<void> {
+/**
+ * Prepare (POST `path` with our signerAddress), sign if it is exactly one `message` holding `contains`
+ * on CERTNET_CHAIN_ID within the fee caps, broadcast; returns once the chain answered code 0.
+ */
+async function writeTx(ctx: Context, account: CertNetAccount, path: string, body: Record<string, unknown>, what: string, message: string, contains: string[]): Promise<void> {
+  if (!ctx.chainId) throw new Stop('set CERTNET_CHAIN_ID (the chain id of the CertNet network) before anything is signed; nothing was sent', 1);
+
   const prepared = await request(ctx, 'POST', path, { signerAddress: account.address, ...body });
 
   if (prepared.status !== 200) throw refusal(`POST ${path}`, prepared.status, prepared.json, account.address, what);
@@ -220,7 +235,7 @@ async function writeTx(ctx: Context, account: CertNetAccount, path: string, body
   let txBytes: string;
 
   try {
-    txBytes = account.signTx(prepared.json);
+    txBytes = account.signTx(prepared.json, { chainId: ctx.chainId, message, contains });
   } catch (error) {
     if (error instanceof UnsignedTxRefused) throw new Stop(`POST ${path}: the gateway's transaction is not signed: ${error.message}; nothing was sent`, 2);
     throw error;
@@ -340,7 +355,9 @@ async function registerDid(ctx: Context, org: string): Promise<void> {
         account,
         '/v1/dids',
         { did, network: ctx.certnet.network, verificationMethods: [{ idFragment: FRAGMENT, type: 'JsonWebKey2020', publicKeyJwk, purposes: ['assertionMethod'] }] },
-        'create this DID'
+        'create this DID',
+        'MsgCreateDid',
+        [did, account.address]
       );
       answer = await readBack(ctx, didPath);
     } else if (existing.status === 410) {
@@ -397,7 +414,7 @@ async function recognise(ctx: Context, org: string, displayName: string): Promis
     const accreditor = accountOf(keyFile, 'CERTNET_ACCREDITOR_KEY_FILE');
 
     console.log(`certnet:register: ${org}: recording the recognition of ${did}, signed by ${accreditor.address}`);
-    await writeTx(ctx, accreditor, '/v1/trust-registry/issuers', { issuerDid: did, displayName, vcTypes: [VCT.diploma], scopes: ['education'] }, 'record issuers in the trust registry');
+    await writeTx(ctx, accreditor, '/v1/trust-registry/issuers', { issuerDid: did, displayName, vcTypes: [VCT.diploma], scopes: ['education'] }, 'record issuers in the trust registry', 'MsgRegisterIssuer', [did]);
     await readBack(ctx, recordPath);
     outcome = 'recognised';
   } else if (existing.status === 200) {
@@ -433,11 +450,16 @@ const HELP = `usage: npm run certnet:register [-- did | recognise | help]
   recognise  record it in the trust registry for diplomas (test deployments only), signed by CERTNET_ACCREDITOR_KEY_FILE
   (none)     both
 Environment: IDENTRA_KEYS_DIR, CERTNET_GATEWAY_URL, CERTNET_NETWORK, CERTNET_GATEWAY_LOCAL_URL (not in production),
+  CERTNET_CHAIN_ID (required to sign: the only chain id signed for),
   CERTNET_ACCREDITOR_KEY_FILE (recognise, when the record is to be written).
 Key files (mode 600, never printed): orgs/<org>/did.key.pem (P-256, the DID's key) and orgs/<org>/${ACCOUNT_FILE}
   (the transaction key: a BIP-39 mnemonic or 64 hex digits; created if absent, or put an existing funded account there).
 Only messages in protobuf-Any JSON form { typeUrl, value: base64 } are signed: contract 0.2.0 does not define
-  \`messages\` and CertNet's protobuf message definitions are not in its package; any other form stops, nothing signed.`;
+  \`messages\` and CertNet's protobuf message definitions are not in its package; any other form stops, nothing signed.
+Only what was asked for is signed, anything else stops (exit 2), nothing signed: chainId = CERTNET_CHAIN_ID; exactly one
+  message, typeUrl /<lowercase package with a segment exactly "certnet">.MsgCreateDid (did) or .MsgRegisterIssuer
+  (recognise), its bytes holding the DID and signer address (did) or the issuer DID (recognise); gas <= ${MAX_GAS}
+  and at most one fee coin of amount <= ${MAX_FEE_AMOUNT} (deliberate caps in certnet-signer.ts).`;
 
 async function main(): Promise<void> {
   const step = process.argv[2] ?? 'all';
@@ -457,9 +479,14 @@ async function main(): Promise<void> {
 
   if (!certnet) throw new Stop('DPKI is not configured: set CERTNET_GATEWAY_URL and CERTNET_NETWORK', 1);
 
+  const chainId = process.env.CERTNET_CHAIN_ID || undefined;
+
+  if (chainId !== undefined && !/^[\x21-\x7e]{1,64}$/.test(chainId)) throw new Stop('CERTNET_CHAIN_ID is not a chain id (1-64 printable ASCII characters, no space)', 1);
+
   const ctx: Context = {
     keysDir,
     certnet,
+    chainId,
     // The only write-enabled gateway fetch: the server's own is read-only.
     fetch: createGatewayFetch({ gatewayUrl: certnet.gatewayUrl, ...(certnet.localUrl ? { localUrl: certnet.localUrl } : {}), write: true }),
     production: process.env.NODE_ENV === 'production' || process.env.IDENTRA_DEPLOYMENT === 'production'

@@ -161,7 +161,15 @@ production deployment yet.
   accrediting body's key given by `CERTNET_ACCREDITOR_KEY_FILE`. The script signs only messages
   in protobuf-`Any` form `{ typeUrl, value }`: the contract does not define `messages` and
   CertNet's protobuf message definitions are not in its package, so any other form stops the
-  script before anything is signed. It is not in the trust list. With DPKI configured but no
+  script before anything is signed. It signs only the transaction it asked for, so a malicious
+  or compromised gateway cannot have the key sign anything else: `chainId` must equal
+  `CERTNET_CHAIN_ID` (required whenever the script signs); exactly one message, whose `typeUrl` is
+  `/` + dot-separated lowercase package segments of which one is exactly `certnet` +
+  `.MsgCreateDid` (DID step) or `.MsgRegisterIssuer` (recognition); its bytes contain the DID and
+  the signer address (DID step) or the issuer DID (recognition); gas at most 2,000,000 and at
+  most one fee coin of at most 1,000,000 (deliberate caps, raised in the script's code if a real
+  network needs more). Anything else stops with exit 2, nothing signed or sent. It is not in the
+  trust list. With DPKI configured but no
   usable DID key, production refuses to start and elsewhere its routes answer `503` (as for every
   hosted organisation).
 - `/v1/health` has `services.dpki: { status, network }` only when DPKI is configured: `up`
