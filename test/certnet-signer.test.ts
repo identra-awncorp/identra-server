@@ -1,0 +1,153 @@
+// The CertNet transaction signer of certnet:register (src/scripts/certnet-signer.ts, ADR-0020
+// decision 14): address derivation, known-answer transactions, the refusals, and that only the
+// script imports it and its libraries.
+import assert from 'node:assert/strict';
+import { readdirSync, readFileSync } from 'node:fs';
+import { join, relative } from 'node:path';
+import { describe, it } from 'node:test';
+
+import { addressOf, readAccount, UnsignedTxRefused } from '../src/scripts/certnet-signer';
+
+// CertNet's PUBLISHED localnet test wallet (docs/certnet/spec-2026-12-03/2-test-vectors.md section 4):
+// a well-known BIP-39 test mnemonic with no value anywhere; not a secret.
+const LOCALNET_TEST_MNEMONIC = 'abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about';
+const LOCALNET_TEST_ADDRESS = 'certnet19rl4cm2hmr8afy4kldpxz3fka4jguq0a5dwu2p';
+
+const VALUE_1 = 'eyJzaWduZXIiOiJjZXJ0bmV0MTlybDRjbTJobXI4YWZ5NGtsZHB4ejNma2E0amd1cTBhNWR3dTJwIiwiZGlkIjoiZGlkOmNlcnRuZXQ6bG9jYWw6MDAxMTIyMzM0NDU1NjY3Nzg4OTlhYWJiY2NkZGVlZmYiLCJ2ZXJpZmljYXRpb25NZXRob2RzIjpbeyJpZEZyYWdtZW50Ijoia2V5LTEiLCJ0eXBlIjoiSnNvbldlYktleTIwMjAiLCJwdWJsaWNLZXlKd2siOnsia3R5IjoiRUMiLCJjcnYiOiJQLTI1NiIsIngiOiJheGZSOHVFc1FrZjR2T2JsWTZSQThuY0RmWUV0NnpPZzlLRTVSZGlZd3BZIiwieSI6IlQtTkM0djRhZjV1TzUtdEtmQS1lRml2T00xZHJNVjdPeTdaQWFEZV9VZlUifSwicHVycG9zZXMiOlsiYXNzZXJ0aW9uTWV0aG9kIl19XX0=';
+const VALUE_2 = 'eyJzaWduZXIiOiJjZXJ0bmV0MTlybDRjbTJobXI4YWZ5NGtsZHB4ejNma2E0amd1cTBhNWR3dTJwIiwiZGlkIjoiZGlkOmNlcnRuZXQ6bG9jYWw6Y2MiLCJ2ZXJpZmljYXRpb25NZXRob2RzIjpbeyJpZEZyYWdtZW50Ijoia2V5LTEiLCJ0eXBlIjoiSnNvbldlYktleTIwMjAiLCJwdWJsaWNLZXlKd2siOnsia3R5IjoiRUMiLCJjcnYiOiJQLTI1NiIsIngiOiJheGZSOHVFc1FrZjR2T2JsWTZSQThuY0RmWUV0NnpPZzlLRTVSZGlZd3BZIiwieSI6IlQtTkM0djRhZjV1TzUtdEtmQS1lRml2T00xZHJNVjdPeTdaQWFEZV9VZlUifSwicHVycG9zZXMiOlsiYXNzZXJ0aW9uTWV0aG9kIl19XX0=';
+const unsigned = (over: Record<string, unknown> = {}) => ({
+  mode: 'non_custodial',
+  chainId: 'certnet-fake-local',
+  signerAddress: LOCALNET_TEST_ADDRESS,
+  accountNumber: '1',
+  sequence: '1',
+  fee: { amount: [{ denom: 'ucert', amount: '500' }], gas: '200000' },
+  messages: [{ typeUrl: '/fake.certnet.did.v1.MsgCreateDid', value: VALUE_2 }],
+  broadcastEndpoint: '/v1/tx/broadcast',
+  ...over
+});
+
+// Known answers. Each UnsignedTxResponse below is what the cosmjs-based fake gateway
+// (e2e/certnet-fake/gateway.mjs, which rebuilds the SignDoc with cosmjs and verifies the signature
+// with @cosmjs/crypto) answered to a Prepare of POST /v1/dids on 2026-12-04, and each TxRaw is what
+// this signer produced for it, which that fake then ACCEPTED at POST /v1/tx/broadcast (200, code 0;
+// the DID was readable back). Vector 1: account number 0 and sequence 0 (both omitted, proto3);
+// vector 2: account number 1 and sequence 1. RFC 6979 signatures: the bytes are deterministic.
+const KNOWN = [
+  {
+    unsigned: unsigned({ accountNumber: '0', sequence: '0', messages: [{ typeUrl: '/fake.certnet.did.v1.MsgCreateDid', value: VALUE_1 }] }),
+    txBytes:
+      'CpMDCpADCiEvZmFrZS5jZXJ0bmV0LmRpZC52MS5Nc2dDcmVhdGVEaWQS6gJ7InNpZ25lciI6ImNlcnRuZXQxOXJsNGNtMmhtcjhhZnk0a2xkcHh6M2ZrYTRqZ3VxMGE1ZHd1MnAiLCJkaWQiOiJkaWQ6Y2VydG5ldDpsb2NhbDowMDExMjIzMzQ0NTU2Njc3ODg5OWFhYmJjY2RkZWVmZiIsInZlcmlmaWNhdGlvbk1ldGhvZHMiOlt7ImlkRnJhZ21lbnQiOiJrZXktMSIsInR5cGUiOiJKc29uV2ViS2V5MjAyMCIsInB1YmxpY0tleUp3ayI6eyJrdHkiOiJFQyIsImNydiI6IlAtMjU2IiwieCI6ImF4ZlI4dUVzUWtmNHZPYmxZNlJBOG5jRGZZRXQ2ek9nOUtFNVJkaVl3cFkiLCJ5IjoiVC1OQzR2NGFmNXVPNS10S2ZBLWVGaXZPTTFkck1WN095N1pBYURlX1VmVSJ9LCJwdXJwb3NlcyI6WyJhc3NlcnRpb25NZXRob2QiXX1dfRJkCk4KRgofL2Nvc21vcy5jcnlwdG8uc2VjcDI1NmsxLlB1YktleRIjCiECT04q2Zw01gubpig8lDGoQYr4ZzISlh+Xp3tjd/zQW2ISBAoCCAESEgoMCgV1Y2VydBIDNTAwEMCaDBpAzp6L/1VzrABlUKO5cZCoSIeFuuDimpzN/BLn0oV5LHZjXvsMAHaIx+n7kga8pGvpuibhBWNRff96t0p+n6p25Q=='
+  },
+  {
+    unsigned: unsigned(),
+    txBytes:
+      'CvUCCvICCiEvZmFrZS5jZXJ0bmV0LmRpZC52MS5Nc2dDcmVhdGVEaWQSzAJ7InNpZ25lciI6ImNlcnRuZXQxOXJsNGNtMmhtcjhhZnk0a2xkcHh6M2ZrYTRqZ3VxMGE1ZHd1MnAiLCJkaWQiOiJkaWQ6Y2VydG5ldDpsb2NhbDpjYyIsInZlcmlmaWNhdGlvbk1ldGhvZHMiOlt7ImlkRnJhZ21lbnQiOiJrZXktMSIsInR5cGUiOiJKc29uV2ViS2V5MjAyMCIsInB1YmxpY0tleUp3ayI6eyJrdHkiOiJFQyIsImNydiI6IlAtMjU2IiwieCI6ImF4ZlI4dUVzUWtmNHZPYmxZNlJBOG5jRGZZRXQ2ek9nOUtFNVJkaVl3cFkiLCJ5IjoiVC1OQzR2NGFmNXVPNS10S2ZBLWVGaXZPTTFkck1WN095N1pBYURlX1VmVSJ9LCJwdXJwb3NlcyI6WyJhc3NlcnRpb25NZXRob2QiXX1dfRJmClAKRgofL2Nvc21vcy5jcnlwdG8uc2VjcDI1NmsxLlB1YktleRIjCiECT04q2Zw01gubpig8lDGoQYr4ZzISlh+Xp3tjd/zQW2ISBAoCCAEYARISCgwKBXVjZXJ0EgM1MDAQwJoMGkAxx8UrAMphinlVPZNQSiItRtXP8HXaBDL+AfYxgVYLlQIDWCESxed1mtAVOHqcgFV6MKUfmAsXJYu/XPG4bVlb'
+  }
+];
+
+const HALF_N = 0x7fffffffffffffffffffffffffffffff5d576e7357a4501ddfe92f46681b20a0n;
+const account = () => readAccount(`${LOCALNET_TEST_MNEMONIC}\n`);
+
+describe('certnet:register signer: accounts', () => {
+  it('the documented localnet mnemonic derives the documented address (m/44\'/118\'/0\'/0/0, prefix certnet)', () => {
+    assert.equal(account().address, LOCALNET_TEST_ADDRESS);
+    assert.equal(readAccount(`  ${LOCALNET_TEST_MNEMONIC.replaceAll(' ', '\n  ')}  `).address, LOCALNET_TEST_ADDRESS, 'any whitespace between words');
+  });
+
+  it('a raw key is 64 hex digits; the address is bech32 certnet of RIPEMD160(SHA256(compressed key))', () => {
+    // secp256k1 private key 1: its public key is the generator G.
+    const g = Buffer.from('0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798', 'hex');
+
+    assert.equal(readAccount(`${'0'.repeat(63)}1\n`).address, addressOf(g));
+    assert.match(addressOf(g), /^certnet1[02-9ac-hj-np-z]{38}$/);
+  });
+
+  it('refuses anything else, without echoing it: a bad checksum, an unknown word, 0, the group order, short hex', () => {
+    const n = 'fffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364141';
+
+    for (const text of [LOCALNET_TEST_MNEMONIC.replace(/about$/, 'abandon'), LOCALNET_TEST_MNEMONIC.replace(/about$/, 'secretword'), '0'.repeat(64), n, 'ab'.repeat(31), '']) {
+      assert.throws(() => readAccount(text), (e: Error) => text === '' || !e.message.includes(text), text.slice(0, 20));
+    }
+  });
+});
+
+describe('certnet:register signer: transactions', () => {
+  it('signs the known-answer UnsignedTxResponses into exactly the bytes the cosmjs-based fake accepted', () => {
+    for (const { unsigned: u, txBytes } of KNOWN) assert.equal(account().signTx(u), txBytes);
+  });
+
+  it('every signature is low-S (64 signatures over different sequences)', () => {
+    for (let s = 0; s < 64; s += 1) {
+      const raw = Buffer.from(account().signTx(unsigned({ sequence: String(s) })), 'base64');
+      // TxRaw ends with field 3: tag 0x1a, length 64, r || s.
+      const signature = raw.subarray(raw.length - 64);
+
+      assert.equal(raw[raw.length - 66], 0x1a);
+      assert.ok(BigInt(`0x${signature.subarray(32).toString('hex')}`) <= HALF_N, `sequence ${s}`);
+    }
+  });
+
+  it('the chain id, account number and sequence are signed: changing any one changes the bytes', () => {
+    const base = account().signTx(unsigned());
+
+    for (const over of [{ chainId: 'certnet-fake-locaL' }, { accountNumber: '2' }, { sequence: '2' }, { accountNumber: '18446744073709551615' }]) {
+      assert.notEqual(account().signTx(unsigned(over)), base, JSON.stringify(over));
+    }
+  });
+
+  it('refuses a message not in protobuf-Any JSON form: needs CertNet\'s message definitions, nothing signed', () => {
+    const forms: unknown[] = [
+      { '@type': '/certnet.did.v1.MsgCreateDid', signer: LOCALNET_TEST_ADDRESS },
+      { type: 'certnet/MsgCreateDid', value: { signer: LOCALNET_TEST_ADDRESS } },
+      { typeUrl: '/fake.certnet.did.v1.MsgCreateDid', value: { signer: LOCALNET_TEST_ADDRESS } },
+      { type_url: '/fake.certnet.did.v1.MsgCreateDid', value: VALUE_2 },
+      { typeUrl: '/fake.certnet.did.v1.MsgCreateDid', value: VALUE_2, extra: 1 },
+      { typeUrl: 'fake.certnet.did.v1.MsgCreateDid', value: VALUE_2 },
+      { typeUrl: '/fake.certnet.did.v1.MsgCreateDid', value: 'not base64!' },
+      { typeUrl: '/fake.certnet.did.v1.MsgCreateDid', value: VALUE_2.replace(/=$/, '') },
+      'a string',
+      null
+    ];
+
+    for (const form of forms) {
+      assert.throws(() => account().signTx(unsigned({ messages: [{ typeUrl: '/fake.certnet.did.v1.MsgCreateDid', value: VALUE_2 }, form] })), (e: Error) =>
+        e instanceof UnsignedTxRefused && /messages\[1\] is not in protobuf-Any JSON form.*CertNet's protobuf message definitions/.test(e.message), JSON.stringify(form));
+    }
+  });
+
+  it('refuses another account, another mode, no message, and numbers or non-uint64 values where the contract has strings', () => {
+    const cases: Array<[Record<string, unknown>, RegExp]> = [
+      [{ signerAddress: 'certnet1l3e9pgs3mmwuwrh95fecme0s0qtn2880p836ud' }, /signerAddress is not this account/],
+      [{ signerAddress: undefined }, /signerAddress is not this account/],
+      [{ mode: 'custodial' }, /mode is not non_custodial/],
+      [{ messages: [] }, /no message/],
+      [{ messages: undefined }, /no message/],
+      [{ accountNumber: 1 }, /accountNumber is not a uint64 decimal string/],
+      [{ sequence: '01' }, /sequence is not a uint64 decimal string/],
+      [{ sequence: '18446744073709551616' }, /sequence is not a uint64 decimal string/],
+      [{ sequence: '-1' }, /sequence is not a uint64 decimal string/],
+      [{ fee: { amount: [], gas: 200000 } }, /fee.gas is not a uint64 decimal string/],
+      [{ fee: { amount: [{ denom: 'ucert', amount: 500 }], gas: '1' } }, /fee.amount is not a list of coins/],
+      [{ chainId: '' }, /chainId is not a chain id/]
+    ];
+
+    for (const [over, message] of cases) {
+      assert.throws(() => account().signTx(unsigned(over)), (e: Error) => e instanceof UnsignedTxRefused && message.test(e.message), JSON.stringify(over));
+    }
+  });
+});
+
+describe('certnet:register signer: who loads it', () => {
+  const src = join(__dirname, '../../src');
+  const files = (dir: string): string[] => readdirSync(dir, { withFileTypes: true }).flatMap((e) => (e.isDirectory() ? files(join(dir, e.name)) : e.name.endsWith('.ts') ? [join(dir, e.name)] : []));
+
+  it('only the signer imports @noble/* and @scure/*, only certnet-register imports the signer, and nothing outside src/scripts imports a script', () => {
+    const imports = (file: string) => [...readFileSync(file, 'utf8').matchAll(/from '([^']+)'|require\('([^']+)'\)|import\('([^']+)'\)/g)].map((m) => m[1] ?? m[2] ?? m[3]!);
+    const by = (test: (spec: string, file: string) => boolean) => files(src).filter((f) => imports(f).some((s) => test(s, f))).map((f) => relative(src, f)).sort();
+
+    assert.deepEqual(by((s) => /^@(noble|scure)\//.test(s)), ['scripts/certnet-signer.ts']);
+    assert.deepEqual(by((s) => /certnet-signer$/.test(s)), ['scripts/certnet-register.ts']);
+    assert.deepEqual(by((s, f) => /(^|\/)scripts\//.test(s) && !relative(src, f).startsWith('scripts/')), []);
+  });
+});
