@@ -1,6 +1,7 @@
 // DPKI off (no CERTNET_* configuration, ADR-0020): the DID issuer truong-mau-certnet does not exist
 // here, even with its rows and accounts left in the database, and health is as before.
 import assert from 'node:assert/strict';
+import { join } from 'node:path';
 import { after, before, describe, it } from 'node:test';
 
 import * as argon2 from 'argon2';
@@ -72,5 +73,13 @@ describe('DPKI off', () => {
 
     assert.deepEqual(Object.keys(health.services), ['database', 'redis', 'trustList', 'statusLists', 'verifier']);
     assert.equal(health.services.statusLists.status, 'up');
+  });
+
+  it('the API process has not loaded the registration script, its signer or the signer\'s libraries', () => {
+    // This repository's own copies (the SDK has its own @noble/hashes, under identra-sdk/node_modules).
+    const own = ['@noble', '@scure'].map((scope) => join(__dirname, '../../node_modules', scope));
+    const loaded = Object.keys(require.cache).filter((path) => /[\\/]src[\\/]scripts[\\/]/.test(path) || own.some((dir) => path.startsWith(dir)));
+
+    assert.deepEqual(loaded, []);
   });
 });

@@ -1,11 +1,12 @@
 // The DID trust path (ADR-0020) end to end over real HTTP, against a stub CertNet gateway shaped
-// like the contract (certnet-stub.ts): `npm run certnet:register` registers truong-mau-certnet's
-// DID and recognition; that issuer issues a diploma through its portal to the SDK wallet; the hosted
-// verifier accepts it on the DID path and follows the trust registry, the gateway's outages and the
-// status list; portal sessions of the two schools never reach each other's credentials.
+// like contract 0.2.0 (certnet-stub.ts): `npm run certnet:register` registers truong-mau-certnet's
+// DID and recognition (non-custodial: Prepare, sign, broadcast, read back); that issuer issues a
+// diploma through its portal to the SDK wallet; the hosted verifier accepts it on the DID path, with
+// the issuer's name from the trust registry, and follows the trust registry, the gateway's outages
+// and the status list; portal sessions of the two schools never reach each other's credentials.
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
-import { createPublicKey, generateKeyPairSync } from 'node:crypto';
+import { createHash, createPublicKey, generateKeyPairSync, randomBytes } from 'node:crypto';
 import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -16,6 +17,7 @@ import { ConfigService } from '@nestjs/config';
 import { NestExpressApplication } from '@nestjs/platform-express';
 import { Test } from '@nestjs/testing';
 
+import { readAccount } from '../src/scripts/certnet-signer';
 import { ISSUERS, IssuerRegistry } from '../src/vc/issuers';
 import { CLOCK, PKI, Pki, vcProviders } from '../src/vc/vc.providers';
 import { call, LOCAL, login, newOffer, newWallet, nodeFetch, ORIGIN, PORT } from './e2e-world';
@@ -24,9 +26,11 @@ import { copiedKeysDir, createTestApp, portalPasswordOf, PROVISION_ENV, randomIp
 
 const STUB_PORT = 47450;
 const DID_ISSUER = 'truong-mau-certnet';
+const DISPLAY_NAME = 'Trường Mẫu CertNet (DEMO)';
 const DPKI_ENV = { CERTNET_GATEWAY_URL: GATEWAY, CERTNET_NETWORK: NETWORK, CERTNET_GATEWAY_LOCAL_URL: `http://127.0.0.1:${STUB_PORT}` };
-const WRITE_TOKEN = 'test-write-token-0123456789';
 const SCRIPT = join(__dirname, '../src/scripts/certnet-register.js');
+// CertNet's PUBLISHED localnet test wallet (2-test-vectors.md section 4): a well-known test mnemonic, not a secret.
+const LOCALNET_TEST_MNEMONIC = 'abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about';
 const DID_CHECK_ORDER = [
   'structure', 'algorithm', 'did_resolution', 'signature', 'validity_time',
   'credential_type', 'issuer_trust', 'status', 'holder_binding', 'query'
@@ -39,13 +43,26 @@ let stub: StubGateway;
 let app: NestExpressApplication;
 let keys = '';
 let firstRun: { code: number | null; out: string };
+let firstRequests: string[] = [];
+
+/** A key file (64 hex digits of a fresh secp256k1 key) with mode 600; its account. */
+function accountFile(path: string) {
+  const hex = randomBytes(32).toString('hex');
+
+  writeFileSync(path, `${hex}\n`, { mode: 0o600 });
+
+  return { path, hex, address: readAccount(hex).address };
+}
+
+/** The accrediting body's account, the one the stub lets write its trust registry. */
+const ACCREDITOR = accountFile(join(work, 'accreditor.key'));
 
 /** IDENTRA_KEYS_DIR with room for orgs/truong-mau-certnet, which certnet:register writes. */
 const keysCopy = (name: string) => copiedKeysDir(join(work, name));
 
 /** The real command, as an operator runs it (asynchronously: the stub gateway lives in this process). */
 function register(env: Record<string, string>, ...args: string[]): Promise<{ code: number | null; out: string }> {
-  const child = spawn(process.execPath, [SCRIPT, ...args], { env: { ...process.env, ...DPKI_ENV, ...env } });
+  const child = spawn(process.execPath, [SCRIPT, ...args], { env: { ...process.env, ...DPKI_ENV, CERTNET_ACCREDITOR_KEY_FILE: ACCREDITOR.path, ...env } });
   let out = '';
 
   child.stdout.on('data', (d: Buffer) => (out += d.toString()));
@@ -57,11 +74,25 @@ function register(env: Record<string, string>, ...args: string[]): Promise<{ cod
 const didFiles = (dir: string) => join(dir, 'orgs', DID_ISSUER);
 const readDid = (dir: string) => JSON.parse(readFileSync(join(didFiles(dir), 'did.json'), 'utf8')) as { did: string; kid: string };
 const did = () => readDid(keys).did;
+const accountOf = (dir: string) => readAccount(readFileSync(join(didFiles(dir), 'certnet-account.key'), 'utf8'));
+/** The DID the script chooses for a key: the first 16 bytes of its RFC 7638 thumbprint, hex. */
+const didOfKey = (pem: string | Buffer) => {
+  const { x, y } = createPublicKey(pem).export({ format: 'jwk' });
+
+  return `did:certnet:${NETWORK}:${createHash('sha256').update(JSON.stringify({ crv: 'P-256', kty: 'EC', x, y })).digest().subarray(0, 16).toString('hex')}`;
+};
+const requestsSince = (seen: number) => stub.requests.slice(seen).map((q) => `${q.method} ${q.path.split('?')[0]}`);
+const sentWrite = (seen: number) => requestsSince(seen).some((r) => r.startsWith('POST'));
 
 before(async () => {
   stub = await startStubGateway(STUB_PORT);
+  stub.accreditors.add(ACCREDITOR.address);
   keys = keysCopy('main');
-  firstRun = await register({ IDENTRA_KEYS_DIR: keys, CERTNET_WRITE_TOKEN: WRITE_TOKEN });
+  // Each write is first invisible to one read (a block not yet committed): the read-back retries.
+  stub.readDelay = 1;
+  firstRun = await register({ IDENTRA_KEYS_DIR: keys });
+  stub.readDelay = 0;
+  firstRequests = requestsSince(0);
   app = await createTestApp({ IDENTRA_KEYS_DIR: keys, ...DPKI_ENV });
   app.useLogger(capturing);
   await app.listen(PORT, '127.0.0.1');
@@ -75,103 +106,216 @@ after(async () => {
 });
 
 describe('npm run certnet:register', () => {
-  it('creates the key (mode 600) and did.json from the gateway answer, and the registry record; the write token is a bearer', () => {
+  it('creates the DID key and the account key (mode 600, never printed), the DID (Prepare, sign, broadcast, read back) and the recognition signed by the accreditor', () => {
     assert.equal(firstRun.code, 0, firstRun.out);
 
     const keyPath = join(didFiles(keys), 'did.key.pem');
+    const accountPath = join(didFiles(keys), 'certnet-account.key');
     const { did: registered, kid } = readDid(keys);
     const publicJwk = createPublicKey(readFileSync(keyPath)).export({ format: 'jwk' });
+    const account = accountOf(keys);
+    const enc = encodeURIComponent(registered);
 
     assert.equal(statSync(keyPath).mode & 0o777, 0o600);
+    assert.equal(statSync(accountPath).mode & 0o777, 0o600);
+    assert.equal(readFileSync(accountPath, 'utf8').trim().split(' ').length, 24, 'a new 24-word mnemonic');
     assert.ok(isCertNetDid(registered, 'local'));
+    assert.equal(registered, didOfKey(readFileSync(keyPath)));
     assert.equal(kid, `${registered}#key-1`);
     assert.deepEqual((stub.dids.get(registered)!.verificationMethod as Array<{ publicKeyJwk: unknown }>)[0]!.publicKeyJwk, { kty: 'EC', crv: 'P-256', x: publicJwk.x, y: publicJwk.y });
-    assert.deepEqual(stub.trust.get(registered), { issuerDid: registered, recognition: 'recognized', scopes: ['education'], vcTypes: [VCT.diploma], accreditingBody: null });
+    assert.equal(stub.controllers.get(registered), account.address);
+    assert.deepEqual(stub.trust.get(registered), {
+      issuerDid: registered, displayName: DISPLAY_NAME, recognition: 'recognized', reason: null, scopes: ['education'], vcTypes: [VCT.diploma], accreditedBy: ACCREDITOR.address
+    });
+    assert.deepEqual(firstRequests, [
+      `GET /v1/dids/${enc}`, 'POST /v1/dids', 'POST /v1/tx/broadcast', `GET /v1/dids/${enc}`, `GET /v1/dids/${enc}`,
+      `GET /v1/trust-registry/issuers/${enc}`, 'POST /v1/trust-registry/issuers', 'POST /v1/tx/broadcast',
+      `GET /v1/trust-registry/issuers/${enc}`, `GET /v1/trust-registry/issuers/${enc}`, `GET /v1/trust-registry/issuers/${enc}`
+    ]);
 
-    const writes = stub.requests.filter((r) => r.method === 'POST');
+    // Addresses only: no key, no mnemonic word sequence, no accreditor key.
+    const mnemonic = readFileSync(accountPath, 'utf8').trim();
 
-    assert.deepEqual(writes.map((r) => [r.path, r.authorization]), [['/v1/dids', `Bearer ${WRITE_TOKEN}`], ['/v1/trust-registry/issuers', `Bearer ${WRITE_TOKEN}`]]);
-    assert.ok(!/PRIVATE KEY|BEGIN/.test(firstRun.out) && !firstRun.out.includes(WRITE_TOKEN), firstRun.out);
-    assert.match(firstRun.out, /the trust registry says: recognised for diplomas/);
+    assert.ok(!/PRIVATE KEY|BEGIN/.test(firstRun.out) && !firstRun.out.includes(mnemonic.split(' ').slice(0, 3).join(' ')) && !firstRun.out.includes(ACCREDITOR.hex), firstRun.out);
+    assert.ok(firstRun.out.includes(account.address) && firstRun.out.includes(ACCREDITOR.address), firstRun.out);
+    assert.match(firstRun.out, /the trust registry says: recognised for diplomas, shown as "Trường Mẫu CertNet \(DEMO\)" beside the DID/);
   });
 
-  it('a second run changes nothing: same key, same DID, no new DID, "already registered" (409) is fine', async () => {
-    const before = [readFileSync(join(didFiles(keys), 'did.key.pem')), readFileSync(join(didFiles(keys), 'did.json'))];
-    const creates = stub.requests.filter((r) => r.path === '/v1/dids').length;
+  it('a second run changes nothing and sends no write: same keys, same DID, the record is already there', async () => {
+    const files = ['did.key.pem', 'certnet-account.key', 'did.json'];
+    const before = files.map((f) => readFileSync(join(didFiles(keys), f)));
+    const seen = stub.requests.length;
     const again = await register({ IDENTRA_KEYS_DIR: keys });
 
     assert.equal(again.code, 0, again.out);
-    assert.deepEqual([readFileSync(join(didFiles(keys), 'did.key.pem')), readFileSync(join(didFiles(keys), 'did.json'))], before);
-    assert.equal(stub.requests.filter((r) => r.path === '/v1/dids').length, creates);
+    assert.deepEqual(files.map((f) => readFileSync(join(didFiles(keys), f))), before);
+    assert.equal(sentWrite(seen), false);
     assert.match(again.out, /already registered/);
     assert.match(again.out, /already in the trust registry; the trust registry says: recognised for diplomas/);
   });
 
-  it('writes no did.json when the returned document does not hold exactly our key in assertionMethod (exit 3), and never replaces the key', async (t) => {
-    t.after(() => (stub.tamper = undefined));
+  it('an existing account is used as it is: the localnet test wallet placed in certnet-account.key controls the DID', async () => {
+    const dir = keysCopy('existing-account');
+
+    mkdirSync(didFiles(dir), { mode: 0o700 });
+    writeFileSync(join(didFiles(dir), 'certnet-account.key'), `${LOCALNET_TEST_MNEMONIC}\n`, { mode: 0o600 });
+    const r = await register({ IDENTRA_KEYS_DIR: dir }, 'did');
+
+    assert.equal(r.code, 0, r.out);
+    assert.equal(stub.controllers.get(readDid(dir).did), 'certnet19rl4cm2hmr8afy4kldpxz3fka4jguq0a5dwu2p');
+    assert.ok(!r.out.includes('abandon'), r.out);
+    assert.equal(readFileSync(join(didFiles(dir), 'certnet-account.key'), 'utf8'), `${LOCALNET_TEST_MNEMONIC}\n`);
+  });
+
+  it('writes no did.json when the document read back does not hold exactly our key, or another account controls it (exit 3); a rerun with an honest gateway finds the DID and sends nothing', async (t) => {
+    t.after(() => (stub.tamperRead = undefined));
     const other = { kty: 'EC', crv: 'P-256', x: 'f83OJ3D2xF1Bg8vub9tLe1gHMzV76e8Tus9uPHvRVEU', y: 'x_FEzRu9m36HLN_tue659LNpXW6pCyStikYjKIWI5a0' };
-    type Created = { did: string; document: { verificationMethod: Array<Record<string, unknown>>; assertionMethod: string[] } };
-    const tampers: Array<[string, (a: Created) => unknown]> = [
-      ['another key', (a) => ({ ...a, document: { ...a.document, verificationMethod: [{ ...a.document.verificationMethod[0], publicKeyJwk: other }] } })],
-      ['a second key', (a) => ({ ...a, document: { ...a.document, verificationMethod: [...a.document.verificationMethod, { id: `${a.did}#key-2`, type: 'JsonWebKey2020', controller: a.did, publicKeyJwk: other }] } })],
-      ['not in assertionMethod', (a) => ({ ...a, document: { ...a.document, assertionMethod: [] } })],
-      ['another key in assertionMethod', (a) => ({ ...a, document: { ...a.document, assertionMethod: [...a.document.assertionMethod, `${a.did}#key-2`] } })],
-      ['another fragment', (a) => ({ ...a, document: { ...a.document, verificationMethod: [{ ...a.document.verificationMethod[0], id: `${a.did}#key-9` }] } })],
-      ['another controller', (a) => ({ ...a, document: { ...a.document, verificationMethod: [{ ...a.document.verificationMethod[0], controller: 'did:certnet:local:other' }] } })],
-      ['another document id', (a) => ({ ...a, document: { ...a.document, id: 'did:certnet:local:other' } })],
-      ['another network', (a) => ({ ...a, did: a.did.replace(':local:', ':testnet:') })],
-      ['no document', (a) => ({ did: a.did })]
+    type Read = { did: string; document: { id: string; verificationMethod: Array<Record<string, unknown>>; assertionMethod: string[] }; metadata: Record<string, unknown> };
+    const doc = (a: Read, change: Partial<Read['document']> & Record<string, unknown>) => ({ ...a, document: { ...a.document, ...change } });
+    const tampers: Array<[string, (a: Read) => unknown, RegExp]> = [
+      ['another key', (a) => doc(a, { verificationMethod: [{ ...a.document.verificationMethod[0], publicKeyJwk: other }] }), /does not hold exactly this key/],
+      ['a second key', (a) => doc(a, { verificationMethod: [...a.document.verificationMethod, { id: `${a.did}#key-2`, type: 'JsonWebKey2020', controller: a.did, publicKeyJwk: other }] }), /does not hold exactly this key/],
+      ['not in assertionMethod', (a) => doc(a, { assertionMethod: [] }), /does not hold exactly this key/],
+      ['another key in assertionMethod', (a) => doc(a, { assertionMethod: [...a.document.assertionMethod, `${a.did}#key-2`] }), /does not hold exactly this key/],
+      ['another fragment', (a) => doc(a, { verificationMethod: [{ ...a.document.verificationMethod[0], id: `${a.did}#key-9` }] }), /does not hold exactly this key/],
+      ['another method controller', (a) => doc(a, { verificationMethod: [{ ...a.document.verificationMethod[0], controller: 'did:certnet:local:other' }] }), /does not hold exactly this key/],
+      ['another document id', (a) => doc(a, { id: 'did:certnet:local:other' }), /does not hold exactly this key/],
+      ['another DID answered', (a) => ({ ...a, did: 'did:certnet:local:other' }), /does not hold exactly this key/],
+      ['no document', (a) => ({ did: a.did }), /does not hold exactly this key/],
+      ['the private member d', (a) => doc(a, { verificationMethod: [{ ...a.document.verificationMethod[0], publicKeyJwk: { ...(a.document.verificationMethod[0]!.publicKeyJwk as object), d: 'jpsQnnGQmL-YBIffH1136cspYG6-0iY7X1fCE9-E9LI' } }] }), /does not hold exactly this key/],
+      ['a point off the curve', (a) => doc(a, { verificationMethod: [{ ...a.document.verificationMethod[0], publicKeyJwk: { ...(a.document.verificationMethod[0]!.publicKeyJwk as object), y: 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA' } }] }), /does not hold exactly this key/],
+      ['another network throughout', (a) => JSON.parse(JSON.stringify(a).replaceAll(':local:', ':testnet:')), /does not hold exactly this key/],
+      ['controlled by another account', (a) => ({ ...a, metadata: { ...a.metadata, controllerAddress: ACCREDITOR.address } }), /is controlled by another account than certnet1/],
+      ['deactivated', (a) => ({ ...a, metadata: { ...a.metadata, deactivated: true } }), /is deactivated/],
+      ['document deactivated', (a) => doc(a, { deactivated: true }), /is deactivated/]
     ];
 
-    for (const [name, tamper] of tampers) {
-      const dir = keysCopy(`tamper-${tampers.findIndex(([n]) => n === name)}`);
+    for (const [i, [name, tamper, message]] of tampers.entries()) {
+      const dir = keysCopy(`tamper-${i}`);
 
-      stub.tamper = tamper as (a: Record<string, unknown>) => Record<string, unknown>;
+      stub.tamperRead = tamper as (a: Record<string, unknown>) => unknown;
       const r = await register({ IDENTRA_KEYS_DIR: dir }, 'did');
 
       assert.equal(r.code, 3, `${name}: ${r.out}`);
-      assert.match(r.out, /does not hold exactly this key/, name);
-      assert.ok(!existsSync(join(didFiles(dir), 'did.json')), name);
-      assert.ok(existsSync(join(didFiles(dir), 'did.key.pem')), name);
+      assert.match(r.out, message, name);
+      assert.match(r.out, /did\.json was not written/, name);
+      assert.deepEqual(readdirSync(didFiles(dir)).sort(), ['certnet-account.key', 'did.key.pem'], name);
     }
 
-    // The same directory again, with an honest gateway: the key generated before is the one registered.
+    // The same directory again, with an honest gateway: the DID created before is found, it is ours, nothing is sent.
     const dir = join(work, 'tamper-0');
     const key = readFileSync(join(didFiles(dir), 'did.key.pem'));
+    const seen = stub.requests.length;
 
-    stub.tamper = undefined;
-    assert.equal((await register({ IDENTRA_KEYS_DIR: dir }, 'did')).code, 0);
+    stub.tamperRead = undefined;
+    const rerun = await register({ IDENTRA_KEYS_DIR: dir }, 'did');
+
+    assert.equal(rerun.code, 0, rerun.out);
+    assert.equal(sentWrite(seen), false, 'no second DID');
+    assert.match(rerun.out, /already on CertNet; checking it is ours/);
     assert.deepEqual(readFileSync(join(didFiles(dir), 'did.key.pem')), key);
-    assert.deepEqual(
-      (stub.dids.get(readDid(dir).did)!.verificationMethod as Array<{ publicKeyJwk: { x: string } }>)[0]!.publicKeyJwk.x,
-      createPublicKey(key).export({ format: 'jwk' }).x
-    );
+    assert.equal(readDid(dir).did, didOfKey(key));
   });
 
-  it('clear refusals: gateway errors (exit 2), a did.json without its key or DPKI off (exit 1); nothing written', async (t) => {
+  it('a DID of our key already controlled by another account is refused before any write (exit 3)', async () => {
+    const dir = keysCopy('taken');
+    const pem = generateKeyPairSync('ec', { namedCurve: 'P-256' }).privateKey.export({ type: 'pkcs8', format: 'pem' });
+    const taken = didOfKey(pem);
+
+    mkdirSync(didFiles(dir), { mode: 0o700 });
+    writeFileSync(join(didFiles(dir), 'did.key.pem'), pem, { mode: 0o600 });
+    stub.dids.set(taken, { id: taken, verificationMethod: [{ id: `${taken}#key-1`, type: 'JsonWebKey2020', controller: taken, publicKeyJwk: createPublicKey(pem).export({ format: 'jwk' }) }], assertionMethod: [`${taken}#key-1`] });
+    stub.controllers.set(taken, ACCREDITOR.address);
+    const seen = stub.requests.length;
+    const r = await register({ IDENTRA_KEYS_DIR: dir }, 'did');
+
+    assert.equal(r.code, 3, r.out);
+    assert.match(r.out, /is controlled by another account/);
+    assert.equal(sentWrite(seen), false);
+    assert.ok(!existsSync(join(didFiles(dir), 'did.json')));
+  });
+
+  it('a transaction it cannot sign is never signed or sent (exit 2): a message not in Any form, another signerAddress, another mode, no message, a number for a string', async (t) => {
+    t.after(() => (stub.tamperPrepare = undefined));
+    const firstMessage = (a: Record<string, unknown>) => (a.messages as Array<Record<string, unknown>>)[0]!;
+    const cases: Array<[string, (a: Record<string, unknown>) => unknown, RegExp]> = [
+      ['an amino-style message', (a) => ({ ...a, messages: [{ type: 'certnet/MsgCreateDid', value: { signer: a.signerAddress } }] }), /not in protobuf-Any JSON form.*CertNet's protobuf message definitions/],
+      ['a JSON value', (a) => ({ ...a, messages: [{ ...firstMessage(a), value: { signer: a.signerAddress } }] }), /not in protobuf-Any JSON form/],
+      ['an @type message', (a) => ({ ...a, messages: [{ '@type': firstMessage(a).typeUrl, signer: a.signerAddress }] }), /not in protobuf-Any JSON form/],
+      ['another signerAddress', (a) => ({ ...a, signerAddress: ACCREDITOR.address }), /signerAddress is not this account/],
+      ['mode', (a) => ({ ...a, mode: 'custodial' }), /mode is not non_custodial/],
+      ['no message', (a) => ({ ...a, messages: [] }), /no message/],
+      ['accountNumber as a number', (a) => ({ ...a, accountNumber: Number(a.accountNumber) }), /accountNumber is not a uint64 decimal string/]
+    ];
+
+    for (const [name, tamper, message] of cases) {
+      const dir = keysCopy(`unsignable-${cases.findIndex(([n]) => n === name)}`);
+
+      stub.tamperPrepare = tamper as (a: Record<string, unknown>) => unknown;
+      const seen = stub.requests.length;
+      const r = await register({ IDENTRA_KEYS_DIR: dir }, 'did');
+
+      assert.equal(r.code, 2, `${name}: ${r.out}`);
+      assert.match(r.out, message, name);
+      assert.match(r.out, /is not signed: .*nothing was sent/, name);
+      assert.ok(!requestsSince(seen).includes('POST /v1/tx/broadcast'), `${name}: nothing broadcast`);
+      assert.ok(!existsSync(join(didFiles(dir), 'did.json')), name);
+    }
+  });
+
+  it('the gateway\'s refusals are named for the operator (exit 2), and a broadcast the chain did not accept (code ≠ 0) writes nothing', async (t) => {
     t.after(() => {
       stub.mode = 'ok';
-      stub.createStatus = undefined;
+      stub.prepareError = undefined;
+      stub.broadcastError = undefined;
+      stub.broadcastCode = undefined;
     });
     const fresh = keysCopy('errors');
     const files = () => readdirSync(didFiles(fresh)).sort();
+    const cases: Array<['prepareError' | 'broadcastError', number, string, RegExp]> = [
+      ['prepareError', 403, 'UNAUTHORIZED', /POST \/v1\/dids: refused \(403 UNAUTHORIZED\): this account \(certnet1\w+\) is not allowed to create this DID/],
+      ['prepareError', 422, 'INVALID_PARAMETER', /POST \/v1\/dids: answered HTTP 422 INVALID_PARAMETER/],
+      ['prepareError', 429, 'RATE_LIMITED', /POST \/v1\/dids: the gateway is rate limiting \(429\)/],
+      ['prepareError', 503, 'CHAIN_UNAVAILABLE', /POST \/v1\/dids: CertNet is unavailable \(503 CHAIN_UNAVAILABLE\)/],
+      ['broadcastError', 403, 'UNAUTHORIZED', /POST \/v1\/tx\/broadcast: refused \(403 UNAUTHORIZED\): this account \(certnet1\w+\) is not allowed to create this DID/],
+      ['broadcastError', 409, 'TX_REJECTED', /POST \/v1\/tx\/broadcast: refused \(409 TX_REJECTED\): most likely the account's sequence moved/],
+      ['broadcastError', 409, 'DID_ALREADY_EXISTS', /POST \/v1\/tx\/broadcast: refused \(409 DID_ALREADY_EXISTS\): it already exists on CertNet/],
+      ['broadcastError', 429, 'RATE_LIMITED', /POST \/v1\/tx\/broadcast: the gateway is rate limiting/],
+      ['broadcastError', 503, 'CHAIN_UNAVAILABLE', /POST \/v1\/tx\/broadcast: CertNet is unavailable/]
+    ];
 
-    for (const status of [401, 422, 500]) {
-      stub.createStatus = status;
+    for (const [knob, status, code, message] of cases) {
+      stub[knob] = [status, code];
       const r = await register({ IDENTRA_KEYS_DIR: fresh }, 'did');
 
-      assert.deepEqual([r.code, /POST \/v1\/dids answered HTTP \d{3}/.test(r.out)], [2, true], r.out);
+      stub[knob] = undefined;
+      assert.deepEqual([r.code, message.test(r.out)], [2, true], `${knob} ${status} ${code}: ${r.out}`);
     }
 
-    stub.createStatus = 202;
-    assert.equal((await register({ IDENTRA_KEYS_DIR: fresh }, 'did')).code, 2);
-    stub.createStatus = undefined;
+    stub.broadcastCode = 5;
+    const failed = await register({ IDENTRA_KEYS_DIR: fresh }, 'did');
+
+    assert.deepEqual([failed.code, /the chain did not accept the transaction \(code 5\)/.test(failed.out)], [2, true], failed.out);
+    stub.broadcastCode = undefined;
 
     stub.mode = 'reset';
     assert.match((await register({ IDENTRA_KEYS_DIR: fresh }, 'did')).out, /the gateway did not answer/);
     stub.mode = 'ok';
-    assert.deepEqual(files(), ['did.key.pem']);
+    assert.deepEqual(files(), ['certnet-account.key', 'did.key.pem']);
+  });
 
+  it('a write that never becomes readable stops after the bounded read-back (exit 2, no did.json)', async (t) => {
+    t.after(() => (stub.readDelay = 0));
+    const dir = keysCopy('never-visible');
+
+    stub.readDelay = 1000;
+    const r = await register({ IDENTRA_KEYS_DIR: dir }, 'did');
+
+    assert.deepEqual([r.code, /still not found 8 s after the broadcast/.test(r.out)], [2, true], r.out);
+    assert.ok(!existsSync(join(didFiles(dir), 'did.json')));
+  });
+
+  it('clear refusals: a did.json without its key, DPKI off, an unknown step (exit 1); help names the Any-form limit', async () => {
     // A DID registered elsewhere without its key here: never a new key for it.
     const orphan = keysCopy('orphan');
 
@@ -186,11 +330,17 @@ describe('npm run certnet:register', () => {
 
     assert.deepEqual([off.code, /DPKI is not configured/.test(off.out)], [1, true], off.out);
     assert.equal((await register({ IDENTRA_KEYS_DIR: keys }, 'everything')).code, 1);
+
+    const help = await register({ IDENTRA_KEYS_DIR: keys }, 'help');
+
+    assert.equal(help.code, 0);
+    assert.match(help.out, /protobuf-Any JSON form.*CertNet's protobuf message definitions/s);
   });
 
-  it('recognise is a step of its own: it needs only did.json and sends only the registry request', async () => {
+  it('recognise is a step of its own: it needs only did.json and the accreditor\'s key file, and writes only the registry record', async () => {
     const body = { ...stub.trust.get(did())! };
     const dir = keysCopy('recognise');
+    const enc = encodeURIComponent(did());
 
     mkdirSync(didFiles(dir), { mode: 0o700 });
     writeFileSync(join(didFiles(dir), 'did.json'), JSON.stringify(readDid(keys)));
@@ -199,11 +349,11 @@ describe('npm run certnet:register', () => {
     const r = await register({ IDENTRA_KEYS_DIR: dir }, 'recognise');
 
     assert.equal(r.code, 0, r.out);
-    assert.deepEqual(stub.requests.slice(seen).map((q) => `${q.method} ${q.path.split('?')[0]}`), [
-      'POST /v1/trust-registry/issuers',
-      `GET /v1/trust-registry/issuers/${encodeURIComponent(did())}`
+    assert.deepEqual(requestsSince(seen), [
+      `GET /v1/trust-registry/issuers/${enc}`, 'POST /v1/trust-registry/issuers', 'POST /v1/tx/broadcast',
+      `GET /v1/trust-registry/issuers/${enc}`, `GET /v1/trust-registry/issuers/${enc}`
     ]);
-    assert.ok(!existsSync(join(didFiles(dir), 'did.key.pem')));
+    assert.deepEqual(readdirSync(didFiles(dir)), ['did.json']);
     assert.deepEqual(stub.trust.get(did()), body);
   });
 });
@@ -248,7 +398,22 @@ describe('npm run certnet:register: local checks and the answer, before and afte
       ['an existing key that is a link', (org, dir) => {
         writeFileSync(join(dir, 'key.pem'), pkcs8(), { mode: 0o600 });
         symlinkSync(join(dir, 'key.pem'), join(org, 'did.key.pem'));
-      }, /did\.key\.pem must be a regular file with mode 600/]
+      }, /did\.key\.pem must be a regular file with mode 600/],
+      ['an account key with mode 644', (org) => {
+        accountFile(join(org, 'certnet-account.key'));
+        chmodSync(join(org, 'certnet-account.key'), 0o644);
+      }, /certnet-account\.key must be a regular file with mode 600/],
+      ['an account key with mode 640 (did.json present)', (org) => {
+        writeFileSync(join(org, 'did.key.pem'), pkcs8(), { mode: 0o600 });
+        writeFileSync(join(org, 'did.json'), JSON.stringify(readDid(keys)));
+        accountFile(join(org, 'certnet-account.key'));
+        chmodSync(join(org, 'certnet-account.key'), 0o640);
+      }, /certnet-account\.key must be a regular file with mode 600/],
+      ['an account key that is a link', (org, dir) => {
+        accountFile(join(dir, 'account.key'));
+        symlinkSync(join(dir, 'account.key'), join(org, 'certnet-account.key'));
+      }, /certnet-account\.key must be a regular file with mode 600/],
+      ['an account key that holds no key', (org) => writeFileSync(join(org, 'certnet-account.key'), 'correct horse battery staple\n', { mode: 0o600 }), /holds neither a BIP-39 mnemonic nor a 64-hex-digit secp256k1 key/]
     ];
 
     for (const [name, prepare, message] of cases) {
@@ -263,6 +428,7 @@ describe('npm run certnet:register: local checks and the answer, before and afte
       assert.equal(r.code, 1, `${name}: ${r.out}`);
       assert.match(r.out, message, name);
       assert.equal(stub.requests.length, seen, `${name}: nothing sent`);
+      assert.ok(!r.out.includes('horse battery'), `${name}: the file's content is never printed`);
       if (!hadJson) assert.ok(!existsSync(join(org, 'did.json')), name);
     }
   });
@@ -276,42 +442,13 @@ describe('npm run certnet:register: local checks and the answer, before and afte
     const r = await register({ IDENTRA_KEYS_DIR: dir }, 'did');
 
     assert.equal(r.code, 0, r.out);
-    assert.ok(!/generated/.test(r.out), r.out);
+    assert.ok(!/generated orgs\/truong-mau-certnet\/did\.key\.pem/.test(r.out), r.out);
     assert.equal(readFileSync(keyPath, 'utf8'), key);
     assert.equal(statSync(keyPath).mode & 0o777, 0o600);
     assert.equal(
       (stub.dids.get(readDid(dir).did)!.verificationMethod as Array<{ publicKeyJwk: { x: string } }>)[0]!.publicKeyJwk.x,
       createPublicKey(key).export({ format: 'jwk' }).x
     );
-  });
-
-  it('refuses a returned key with private members (d, p, k), a point off the curve, and a DID of another network even when the whole answer agrees with it (exit 3)', async (t) => {
-    t.after(() => (stub.tamper = undefined));
-    const withKey = (a: Record<string, unknown>, change: (key: Record<string, unknown>) => Record<string, unknown>) => {
-      const out = structuredClone(a) as { document: { verificationMethod: Array<{ publicKeyJwk: Record<string, unknown> }> } };
-
-      out.document.verificationMethod[0]!.publicKeyJwk = change(out.document.verificationMethod[0]!.publicKeyJwk);
-
-      return out as unknown as Record<string, unknown>;
-    };
-    const tampers: Array<[string, (a: Record<string, unknown>) => Record<string, unknown>]> = [
-      ...(['d', 'p', 'k'] as const).map((member): [string, (a: Record<string, unknown>) => Record<string, unknown>] => [
-        `the private member ${member}`,
-        (a) => withKey(a, (key) => ({ ...key, [member]: 'jpsQnnGQmL-YBIffH1136cspYG6-0iY7X1fCE9-E9LI' }))
-      ]),
-      ['a point off the curve', (a) => withKey(a, (key) => ({ ...key, y: 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA' }))],
-      ['another network throughout (did, document id, method, controller, assertionMethod)', (a) => JSON.parse(JSON.stringify(a).replaceAll(':local:', ':testnet:'))]
-    ];
-
-    for (const [name, tamper] of tampers) {
-      const dir = fresh();
-
-      stub.tamper = tamper;
-      const r = await register({ IDENTRA_KEYS_DIR: dir }, 'did');
-
-      assert.equal(r.code, 3, `${name}: ${r.out}`);
-      assert.ok(!existsSync(join(didFiles(dir), 'did.json')), name);
-    }
   });
 
   it('CERTNET_GATEWAY_LOCAL_URL is refused in production, also by IDENTRA_DEPLOYMENT alone, and so is the local network: nothing sent', async () => {
@@ -322,7 +459,7 @@ describe('npm run certnet:register: local checks and the answer, before and afte
       [{ NODE_ENV: 'production' }, /CERTNET_GATEWAY_LOCAL_URL is for development and tests only/],
       [{ IDENTRA_DEPLOYMENT: 'production', CERTNET_GATEWAY_LOCAL_URL: '' }, /CERTNET_NETWORK=local is refused in production/]
     ] as const) {
-      const r = await register({ IDENTRA_KEYS_DIR: fresh(), CERTNET_WRITE_TOKEN: WRITE_TOKEN, ...env });
+      const r = await register({ IDENTRA_KEYS_DIR: fresh(), ...env });
 
       assert.deepEqual([r.code, message.test(r.out)], [1, true], `${JSON.stringify(env)}: ${r.out}`);
     }
@@ -338,7 +475,7 @@ describe('npm run certnet:register: local checks and the answer, before and afte
       { IDENTRA_DEPLOYMENT: 'Production' }, { IDENTRA_DEPLOYMENT: ' production ' }, { IDENTRA_DEPLOYMENT: 'PRODUCTION' }
     ]) {
       // The local network and the plain-http local URL, which only development may use.
-      const r = await register({ IDENTRA_KEYS_DIR: fresh(), CERTNET_WRITE_TOKEN: WRITE_TOKEN, ...env });
+      const r = await register({ IDENTRA_KEYS_DIR: fresh(), ...env });
 
       assert.deepEqual([r.code, /must be (development, test or production|production or unset)/.test(r.out)], [1, true], `${JSON.stringify(env)}: ${r.out}`);
     }
@@ -397,7 +534,7 @@ describe('npm run certnet:register: local checks and the answer, before and afte
   });
 });
 
-describe('npm run certnet:register -- recognise: the record read back decides the exit code', () => {
+describe('npm run certnet:register -- recognise: the accreditor, test deployments only, and the record read back', () => {
   let n = 0;
   const dir = () => {
     const d = keysCopy(`recognise-readback-${n++}`);
@@ -407,27 +544,32 @@ describe('npm run certnet:register -- recognise: the record read back decides th
 
     return d;
   };
-  const record = (over: Record<string, unknown>) => ({ issuerDid: did(), recognition: 'recognized', scopes: ['education'], vcTypes: [VCT.diploma], accreditingBody: null, ...over });
+  const record = (over: Record<string, unknown>) => ({ issuerDid: did(), displayName: DISPLAY_NAME, recognition: 'recognized', reason: null, scopes: ['education'], vcTypes: [VCT.diploma], ...over });
 
-  it('an existing (409) record that is rejected, or lacks the diploma type, exits 4 and says what the registry says; recognised exits 0', async (t) => {
+  it('an existing record that is rejected, unrecognized, or lacks the diploma type exits 4 and says what the registry says; recognised exits 0; nothing is written', async (t) => {
     const original = stub.trust.get(did())!;
 
     t.after(() => stub.trust.set(did(), original));
 
     const cases: Array<[string, Record<string, unknown>, number, RegExp]> = [
       ['rejected', record({ recognition: 'rejected' }), 4, /rejected in the CertNet trust registry.*accrediting body must correct the record/s],
-      ['no diploma type', record({ vcTypes: ['urn:other:type'] }), 4, /not recognised for this credential type.*accrediting body must correct the record/s],
-      ['no types at all', record({ vcTypes: [] }), 4, /not recognised for this credential type/],
-      ['a longer type name is not the diploma type', record({ vcTypes: [`${VCT.diploma}-x`] }), 4, /not recognised for this credential type/],
+      ['unrecognized', record({ recognition: 'unrecognized' }), 4, /not recognised by the CertNet trust registry for this type or time.*accrediting body must correct the record/s],
+      ['no diploma type (the gateway answers unrecognized)', record({ vcTypes: ['urn:other:type'] }), 4, /not recognised by the CertNet trust registry for this type or time/],
+      ['no types at all', record({ vcTypes: [] }), 4, /not recognised by the CertNet trust registry for this type or time/],
+      ['a longer type name is not the diploma type', record({ vcTypes: [`${VCT.diploma}-x`] }), 4, /not recognised by the CertNet trust registry for this type or time/],
+      ['expired', record({ validUntil: '2020-01-01T00:00:00Z' }), 4, /the recognition has expired/],
+      ['a recognition outside the contract', record({ recognition: 'maybe' }), 2, /could not be read back \(gateway error\)/],
       ['recognised with the type', record({}), 0, /already in the trust registry; the trust registry says: recognised for diplomas/]
     ];
 
     for (const [name, existing, code, message] of cases) {
       stub.trust.set(did(), existing);
+      const seen = stub.requests.length;
       const r = await register({ IDENTRA_KEYS_DIR: dir() }, 'recognise');
 
       assert.equal(r.code, code, `${name}: ${r.out}`);
       assert.match(r.out, message, name);
+      assert.equal(sentWrite(seen), false, `${name}: nothing written`);
       assert.deepEqual(stub.trust.get(did()), existing, `${name}: the record is never repaired`);
     }
   });
@@ -458,7 +600,52 @@ describe('npm run certnet:register -- recognise: the record read back decides th
     }
   });
 
-  it('a fresh registration (201) exits 0; a read-back that fails for a gateway reason exits 2', async (t) => {
+  it('refused outside test deployments (production, mainnet), before anything is sent', async () => {
+    const seen = stub.requests.length;
+
+    for (const env of <Array<Record<string, string>>>[
+      { IDENTRA_DEPLOYMENT: 'production', CERTNET_NETWORK: 'testnet', CERTNET_GATEWAY_LOCAL_URL: '' },
+      { NODE_ENV: 'production', CERTNET_NETWORK: 'testnet', CERTNET_GATEWAY_LOCAL_URL: '' },
+      { CERTNET_NETWORK: 'mainnet' }
+    ]) {
+      const r = await register({ IDENTRA_KEYS_DIR: dir(), ...env }, 'recognise');
+
+      assert.deepEqual([r.code, /recognise is for test deployments only/.test(r.out)], [1, true], `${JSON.stringify(env)}: ${r.out}`);
+    }
+
+    assert.equal(stub.requests.length, seen);
+  });
+
+  it('the accreditor\'s key file: required, mode 600, and an account the registry does not allow is named (exit 2); nothing recorded', async (t) => {
+    const original = stub.trust.get(did())!;
+
+    t.after(() => stub.trust.set(did(), original));
+    stub.trust.delete(did());
+
+    const loose = accountFile(join(work, 'loose-accreditor.key'));
+
+    chmodSync(loose.path, 0o644);
+    const stranger = accountFile(join(work, 'stranger.key'));
+    const cases: Array<[Record<string, string>, number, RegExp]> = [
+      [{ CERTNET_ACCREDITOR_KEY_FILE: '' }, 1, /set CERTNET_ACCREDITOR_KEY_FILE/],
+      [{ CERTNET_ACCREDITOR_KEY_FILE: 'accreditor.key' }, 1, /set CERTNET_ACCREDITOR_KEY_FILE \(an absolute path\)/],
+      [{ CERTNET_ACCREDITOR_KEY_FILE: join(work, 'missing.key') }, 1, /CERTNET_ACCREDITOR_KEY_FILE is missing/],
+      [{ CERTNET_ACCREDITOR_KEY_FILE: loose.path }, 1, /CERTNET_ACCREDITOR_KEY_FILE must be a regular file with mode 600/],
+      [{ CERTNET_ACCREDITOR_KEY_FILE: stranger.path }, 2, /POST \/v1\/tx\/broadcast: refused \(403 UNAUTHORIZED\): this account \(certnet1\w+\) is not allowed to record issuers in the trust registry/]
+    ];
+
+    for (const [env, code, message] of cases) {
+      const seen = stub.requests.length;
+      const r = await register({ IDENTRA_KEYS_DIR: dir(), ...env }, 'recognise');
+
+      assert.deepEqual([r.code, message.test(r.out)], [code, true], `${JSON.stringify(env)}: ${r.out}`);
+      if (code === 1) assert.equal(sentWrite(seen), false, 'nothing sent');
+      assert.ok(!r.out.includes(loose.hex) && !r.out.includes(stranger.hex));
+      assert.equal(stub.trust.has(did()), false);
+    }
+  });
+
+  it('a fresh registration exits 0; a read-back that fails for a gateway reason exits 2', async (t) => {
     const original = stub.trust.get(did())!;
 
     t.after(() => {
@@ -475,9 +662,10 @@ describe('npm run certnet:register -- recognise: the record read back decides th
     stub.mode = 'trust-unavailable';
     const down = await register({ IDENTRA_KEYS_DIR: dir() }, 'recognise');
 
-    assert.deepEqual([down.code, /could not be read back/.test(down.out)], [2, true], down.out);
+    assert.deepEqual([down.code, /answered HTTP 503 CHAIN_UNAVAILABLE/.test(down.out)], [2, true], down.out);
   });
 });
+
 
 describe('start-up check of the DID issuer', () => {
   it('a did.json naming a DID of another network than CERTNET_NETWORK makes the issuer unable to sign', async () => {
@@ -657,14 +845,64 @@ describe('the DID issuer truong-mau-certnet and the hosted verifier', () => {
     assert.equal(done.result.issuerDid, did());
   });
 
-  it('verified on the DID path: trustPath did, the issuer DID, no issuer name', async () => {
+  it('verified on the DID path: trustPath did, the issuer DID and the name the trust registry holds beside it, no trust-list issuer', async () => {
     const { body } = await present(holder.wallet, credentialId);
 
     assert.equal(body.status, 'verified', JSON.stringify(body));
     assert.deepEqual(body.result.checks.map((c: { id: string }) => c.id), DID_CHECK_ORDER);
     assert.ok(body.result.checks.every((c: { ok: boolean; code: string | null }) => c.ok && c.code === null));
-    assert.deepEqual([body.result.trustPath, body.result.issuerDid, 'issuer' in body.result], ['did', did(), false]);
+    assert.equal(stub.trust.get(did())!.displayName, DISPLAY_NAME);
+    assert.deepEqual([body.result.trustPath, body.result.issuerDid, body.result.issuerDisplayName, 'issuer' in body.result], ['did', did(), DISPLAY_NAME, false]);
     assert.deepEqual(body.result.claims, { ho_ten: 'Võ Ngọc Khánh Linh', nganh: 'Công nghệ thông tin' });
+  });
+
+  it('a name the SDK cannot show safely (bidi control, zero-width, control character) or none at all arrives as null; the credential still verifies', async (t) => {
+    const record = stub.trust.get(did())!;
+    const original = { ...record };
+
+    t.after(() => {
+      for (const k of Object.keys(record)) delete record[k];
+      Object.assign(record, original);
+    });
+
+    for (const [name, change] of [
+      ['a right-to-left override', { displayName: 'Trường Mẫu \u202ECertNet' }],
+      ['a zero-width space', { displayName: 'Trường\u200BMẫu' }],
+      ['a control character', { displayName: 'Trường\u0007Mẫu' }],
+      ['an empty name', { displayName: '   ' }],
+      ['a number', { displayName: 42 }],
+      ['no name', { displayName: undefined }]
+    ] as const) {
+      Object.assign(record, change);
+      if (change.displayName === undefined) delete record.displayName;
+      const { body } = await present(holder.wallet, credentialId);
+
+      assert.equal(body.status, 'verified', `${name}: ${JSON.stringify(body)}`);
+      assert.deepEqual([body.result.issuerDid, body.result.issuerDisplayName], [did(), null], name);
+    }
+  });
+
+  it('unrecognized from the trust registry (another type, or the record says so) is "not recognised": ISSUER_NOT_TRUSTED, the session final, never the 503 of an unreachable CertNet', async (t) => {
+    const record = stub.trust.get(did())!;
+    const original = { ...record };
+
+    t.after(() => Object.assign(record, original));
+    recordAnswers(t);
+
+    for (const [name, change] of [
+      ['the record lacks the diploma type (the gateway\'s strict match)', { vcTypes: ['urn:other:type'] }],
+      ['the record says unrecognized', { recognition: 'unrecognized' }]
+    ] as const) {
+      Object.assign(record, original, change);
+      const { body, submitted, line } = await present(holder.wallet, credentialId);
+
+      assert.deepEqual(submitted, { ok: true }, name);
+      assert.equal(answers.pop()?.status, 200, name);
+      assert.equal(body.status, 'failed', name);
+      assert.deepEqual(firstFailure(body.result.checks), { id: 'issuer_trust', ok: false, code: 'ISSUER_NOT_TRUSTED' }, name);
+      assert.deepEqual(['issuerDid' in body.result, 'issuerDisplayName' in body.result], [false, false], name);
+      assert.match(line ?? '', /: failed \(ISSUER_NOT_TRUSTED\)$/, name);
+    }
   });
 
   it('the trust registry gives no answer: fails at issuer_trust with TRUST_LIST_UNAVAILABLE, never accepted', async (t) => {
@@ -675,13 +913,12 @@ describe('the DID issuer truong-mau-certnet and the hosted verifier', () => {
     assert.equal(submitted.ok, true);
     assert.equal(body.status, 'failed');
     assert.deepEqual(firstFailure(body.result.checks), { id: 'issuer_trust', ok: false, code: 'TRUST_LIST_UNAVAILABLE' });
-    assert.deepEqual(['claims' in body.result, 'trustPath' in body.result, 'issuerDid' in body.result], [false, false, false]);
+    assert.deepEqual(['claims' in body.result, 'trustPath' in body.result, 'issuerDid' in body.result, 'issuerDisplayName' in body.result], [false, false, false, false]);
   });
 
   it('once the registry says rejected the next session fails exactly at issuer_trust (ISSUER_NOT_TRUSTED); recognised again, it verifies', async () => {
-    const reject = await fetch(`${stub.url}/v1/trust-registry/issuers/${encodeURIComponent(did())}/reject`, { method: 'POST' });
-
-    assert.equal(reject.status, 200);
+    // What a MsgRejectIssuer by the accreditor leaves in the registry.
+    stub.trust.get(did())!.recognition = 'rejected';
     const { body } = await present(holder.wallet, credentialId);
 
     assert.equal(body.status, 'failed');
@@ -735,6 +972,8 @@ describe('the DID issuer truong-mau-certnet and the hosted verifier', () => {
     const presented = await present(x509.wallet, tm.accepted.ok ? tm.accepted.credentialId : '');
 
     assert.deepEqual([presented.body.status, presented.body.result.trustPath, presented.body.result.issuer?.maToChuc], ['verified', 'x509', 'VATVN-0100000001']);
+    // The X.509 result keeps its exact shape: no DID-path member.
+    assert.deepEqual(Object.keys(presented.body.result).sort(), ['checks', 'claims', 'issuer', 'ok', 'trustPath', 'verifiedAt']);
   });
 
   it('the issuer selector of the portal sign-in: an account of another school is unknown there', async () => {

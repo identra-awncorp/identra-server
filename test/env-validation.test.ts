@@ -271,7 +271,7 @@ describe('CertNet (DPKI) configuration, ADR-0020', () => {
     for (const NODE_ENV of ['development', 'test']) assert.equal(certnetConfig({ ...on, NODE_ENV })?.network, 'local');
   });
 
-  it('refuses the local network in production: anyone can write its trust registry', () => {
+  it('refuses the local network in production: its trust registry is written by whoever runs it', () => {
     assert.throws(() => validateEnv({ ...productionEnv, ...on }), /CERTNET_NETWORK=local is refused in production/);
     assert.throws(() => validateEnv({ ...productionEnv, ...on, IDENTRA_DEPLOYMENT: 'production' }), /CERTNET_NETWORK=local is refused in production/);
     assert.equal(validateEnv({ ...productionEnv, ...on, CERTNET_NETWORK: 'mainnet' }).CERTNET_NETWORK, 'mainnet');
