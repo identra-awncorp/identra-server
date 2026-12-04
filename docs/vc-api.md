@@ -127,8 +127,10 @@ Rules:
 - One credential per access token. The same credential request sent again with the same
   (already spent) access token, by the same proof key with the same `c_nonce` (a wallet whose
   answer was lost resends the very request) gets the SAME credential again while the token lives
-  (300 s); anything else with a spent token stays `401 invalid_token` (LG-02, ADR-0010 addendum of
-  04/12/2026). The credential is kept for that only in Redis, encrypted under a key derived from the
+  (300 s), at most 3 times, encrypted whenever the first answer was; anything else with a spent
+  token stays `401 invalid_token` (LG-02, ADR-0010 addendum of 04/12/2026). While the first request
+  is still being issued, the same request (or one naming the `c_nonce` it took) is answered `503
+  temporarily_unavailable` with `Retry-After: 1`. The credential is kept for that only in Redis, encrypted under a key derived from the
   token. The proof JWT must be
   `typ: openid4vci-proof+jwt`, ES256, header `jwk`, `aud` = issuer identifier,
   `nonce` = an unused `c_nonce`. Its key becomes `cnf.jwk`.
@@ -282,7 +284,8 @@ a client cannot ask for arbitrary claims.
   `verified` or `failed` (revoked, untrusted issuer, query not satisfied). Every later response
   for that request (LG-16, LG-17): the very body that made it final (a wallet whose answer was
   lost sends it again) → `200 {}` again, nothing re-evaluated; any other body → `400 { "error":
-  "already_answered" }` (another wallet answered first); neither counts. A session ended by the 10
+  "already_answered" }` (another wallet answered first); neither counts. A response arriving in the
+  moment the session is being made final gets `503 temporarily_unavailable` with `Retry-After: 1`. A session ended by the 10
   refused responses, cancelled or expired has no such body: `400 invalid_request`.
 - Declining (LG-14): the OpenID4VP error response, sent like a response (a JWE to the session key)
   whose plaintext is exactly `{ "error": "access_denied", "state": "<the request's state>" }`
