@@ -17,7 +17,7 @@ import { ACCESS_TOKEN_SECONDS, OFFER_STATUS_SECONDS, type HttpRequest, type Http
 
 import { allowAnyOrigin, apiError, HttpResponse, oauthError, ProtocolErrorFilter, V1ErrorFilter } from '../common/http-errors';
 import { RateLimit, RateLimitFailClosed } from '../common/rate-limit';
-import { clientOf, Reservation } from '../common/live-cap';
+import { clientOf, portalClientOf, Reservation } from '../common/live-cap';
 import { createRedisStateStore, StateStore } from '../common/state-store';
 import { DemoPortalGuard, PortalSession, PortalSessionData } from '../demo-portal/portal-sessions';
 import { PrismaService } from '../infrastructure/prisma/prisma.service';
@@ -211,7 +211,8 @@ export class PortalOffersController {
     // The PIN (txCode) exists only in this response: the SDK keeps a keyed hash of it.
     const offer = await hosted.issuer.createOffer({ subjectRef: session.username, configurationId: CONFIGURATION });
     // Counted once created (its id is the member); refused, it is removed again at once.
-    const slot = await hosted.reserveOffer(offer.offerId, clientOf(req.ip));
+    // Counted per login session within its address (LG-26), not per address alone.
+    const slot = await hosted.reserveOffer(offer.offerId, portalClientOf(session.sessionHash, req.ip));
 
     if (!slot.ok) throw refusal(slot, 'offers');
 

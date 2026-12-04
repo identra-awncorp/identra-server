@@ -12,7 +12,7 @@ import { NETWORK_SHARES } from '../src/common/live-cap';
 import { RATE_LIMITS } from '../src/common/rate-limit';
 import { PrismaService } from '../src/infrastructure/prisma/prisma.service';
 import { RedisService } from '../src/infrastructure/redis/redis.service';
-import { NONCES_PER_CLIENT, OFFERS_PER_CLIENT } from '../src/vc/issuers';
+import { NONCES_PER_CLIENT, OFFERS_PER_ADDRESS, OFFERS_PER_SESSION } from '../src/vc/issuers';
 import { SESSIONS_PER_CLIENT } from '../src/vc/verification.controllers';
 import { call, keysDir, LOCAL, login, newOffer, newWallet, offerState, PORT } from './e2e-world';
 import { createTestApp, seedPortalAccounts, TEST_PORTAL_PASSWORD } from './helpers';
@@ -97,17 +97,28 @@ describe('B-1: the anonymous nonce endpoint', () => {
   });
 });
 
-describe('B-2: offers of the shared student accounts', () => {
-  it('one sign-in from one address, then from ten (56 each, the reviewer\'s rate): they hold their share; another student gets an offer', async () => {
+describe('B-2: offers of the shared student accounts (LG-26: per login session, inside a ceiling per address)', () => {
+  it('one sign-in from one address, then from ten (56 each): it holds its share; many sign-ins behind one address hold the address ceiling; another student gets an offer', async () => {
+    const live = () => redis().zcard('state:live:vci-offers:truong-mau');
+    const before = await live();
     const attacker = await login('sv001');
-    const post = (ip: string) => call('POST', '/v1/demo/school/offers', { token: attacker, ip }).then((r) => r.status);
-    const one = await flood(1, 56, post, 3);
-    const ten = await flood(10, 56, post, 4);
+    const post = (token: string) => (ip: string) => call('POST', '/v1/demo/school/offers', { token, ip }).then((r) => r.status);
+    const one = await flood(1, 56, post(attacker), 3);
+    const ten = await flood(10, 56, post(attacker), 4);
 
     console.log(`offers as sv001, 1 client x 56: ${JSON.stringify(one.statuses)}; 10 clients x 56 (${ten.ms} ms): ${JSON.stringify(ten.statuses)}`);
-    assert.deepEqual(one.statuses, { 201: OFFERS_PER_CLIENT, 429: 56 - OFFERS_PER_CLIENT });
-    assert.deepEqual(ten.statuses, { 201: 10 * OFFERS_PER_CLIENT, 429: 10 * (56 - OFFERS_PER_CLIENT) });
-    assert.equal(await redis().zcard('state:live:vci-offers:truong-mau'), 11 * OFFERS_PER_CLIENT);
+    assert.deepEqual(one.statuses, { 201: OFFERS_PER_SESSION, 429: 56 - OFFERS_PER_SESSION });
+    assert.deepEqual(ten.statuses, { 429: 560 }, 'more addresses buy one session nothing');
+
+    // A room: many sign-ins on one Wi-Fi, three offers each; the address holds its ceiling.
+    const room: string[] = [];
+
+    for (let i = 0; i < OFFERS_PER_ADDRESS / 2 + 5; i += 1) room.push(await login('sv001'));
+    const crowd = tally(await pool(room.flatMap((t) => [0, 1, 2].map(() => () => post(t)('203.0.113.77')))));
+
+    console.log(`offers of ${room.length} sign-ins behind one address, 3 each: ${JSON.stringify(crowd)}`);
+    assert.deepEqual(crowd, { 201: OFFERS_PER_ADDRESS, 429: room.length * 3 - OFFERS_PER_ADDRESS });
+    assert.equal((await live()) - before, OFFERS_PER_SESSION + OFFERS_PER_ADDRESS);
 
     const victim = await call('POST', '/v1/demo/school/offers', { token: await login('sv002'), ip: '203.0.113.50' });
 
@@ -122,8 +133,8 @@ describe('B-3: verification session creation', () => {
   it('300 INVALID bodies from 10 addresses spend nothing; then valid floods from 1 and 10 addresses hold their share; a visitor still gets a session', async () => {
     const junk = await flood(10, 30, create({ verifier: 'x' }), 5);
     const afterJunk = await call('POST', '/v1/verification/sessions', { body: valid, ip: '203.0.113.52' });
-    const one = await flood(1, 30, create(valid), 6);
-    const ten = await flood(10, 30, create(valid), 7);
+    const one = await flood(1, 50, create(valid), 6);
+    const ten = await flood(10, 50, create(valid), 7);
     const victim = await call('POST', '/v1/verification/sessions', { body: valid, ip: '203.0.113.53' });
 
     console.log(
@@ -132,8 +143,8 @@ describe('B-3: verification session creation', () => {
     );
     assert.deepEqual(junk.statuses, { 400: 300 });
     assert.equal(afterJunk.status, 201);
-    assert.deepEqual(one.statuses, { 201: SESSIONS_PER_CLIENT, 429: 30 - SESSIONS_PER_CLIENT });
-    assert.deepEqual(ten.statuses, { 201: 10 * SESSIONS_PER_CLIENT, 429: 10 * (30 - SESSIONS_PER_CLIENT) });
+    assert.deepEqual(one.statuses, { 201: SESSIONS_PER_CLIENT, 429: 50 - SESSIONS_PER_CLIENT });
+    assert.deepEqual(ten.statuses, { 201: 10 * SESSIONS_PER_CLIENT, 429: 10 * (50 - SESSIONS_PER_CLIENT) });
     assert.equal(victim.status, 201);
   });
 });
@@ -208,15 +219,21 @@ describe('B-5: one IPv6 /48, 256 /56s asking for offers', () => {
     const before = await live();
     const tasks: Array<() => Promise<number>> = [];
 
+    // One sign-in per /56 (LG-26 counts sessions inside their /48).
+    const sessions: string[] = [attacker];
+
+    while (sessions.length < 60) sessions.push(await login('sv001'));
     for (let i = 0; i < 256; i += 1) {
-      for (let k = 0; k < OFFERS_PER_CLIENT; k += 1) tasks.push(() => call('POST', '/v1/demo/school/offers', { token: attacker, ip: in48(0xab, i) }).then((r) => r.status));
+      const token = sessions[i % sessions.length]!;
+
+      for (let k = 0; k < OFFERS_PER_SESSION; k += 1) tasks.push(() => call('POST', '/v1/demo/school/offers', { token, ip: in48(0xab, i) }).then((r) => r.status));
     }
 
     const statuses = tally(await pool(tasks));
 
-    console.log(`offers from 256 /56s of one /48: ${JSON.stringify(statuses)}`);
-    assert.deepEqual(statuses, { 201: NETWORK_SHARES * OFFERS_PER_CLIENT, 429: 256 * OFFERS_PER_CLIENT - NETWORK_SHARES * OFFERS_PER_CLIENT });
-    assert.equal((await live()) - before, NETWORK_SHARES * OFFERS_PER_CLIENT);
+    console.log(`offers from 256 /56s of one /48, ${sessions.length} sign-ins: ${JSON.stringify(statuses)}`);
+    assert.deepEqual(statuses, { 201: OFFERS_PER_ADDRESS, 429: 256 * OFFERS_PER_SESSION - OFFERS_PER_ADDRESS });
+    assert.equal((await live()) - before, OFFERS_PER_ADDRESS);
 
     for (const ip of ['203.0.113.60', in48(0xcd, 1)]) {
       const victim = await call('POST', '/v1/demo/school/offers', { token: await login('sv002'), ip });

@@ -58,8 +58,12 @@ export type Reservation = { ok: true } | { ok: false; scope: 'client' | 'global'
 export interface ReserveOptions {
   /** Live ids of this kind across all clients: the memory bound. */
   cap: number;
-  /** The share of one client (`clientOf`) inside `cap`; its IPv6 /48 holds NETWORK_SHARES × `cap`. */
-  perClient?: Client & { cap: number };
+  /**
+   * The share of one client (`clientOf`) inside `cap`; its `network` holds `networkCap`, by default
+   * NETWORK_SHARES × `cap` (an IPv6 /48). A portal session's share uses `network` for its address
+   * with a ceiling of its own (portalClientOf).
+   */
+  perClient?: Client & { cap: number; networkCap?: number };
 }
 
 /**
@@ -107,6 +111,16 @@ export function clientOf(ip: string | undefined): Client {
   return { key: normalizeIp(ip ?? 'unknown', 56), ...(network ? { network } : {}) };
 }
 
+/**
+ * The client of a signed-in portal user's shares (LG-26): the login session itself (its share counts
+ * what that session holds, wherever it comes from), inside its address (an IPv4 address or an IPv6
+ * /48) as `network`, which holds a much larger ceiling for every session behind it, so that a room
+ * on one Wi-Fi is not refused at the sixth person while one address still cannot hold the caps.
+ */
+export function portalClientOf(sessionHash: string, ip: string | undefined): Client {
+  return { key: `portal-session:${sessionHash}`, network: `address:${networkOf(ip) ?? clientOf(ip).key}` };
+}
+
 export function createLiveCaps(redis: Redis, clock: { now(): Date }): LiveCaps {
   const key = (kind: string) => `state:live:${kind}`;
   const owners = (kind: string) => `${key(kind)}:owners`;
@@ -121,7 +135,7 @@ export function createLiveCaps(redis: Redis, clock: { now(): Date }): LiveCaps {
         ...(perClient ? [`${key(kind)}:client:${perClient.key}`] : []),
         ...(perClient?.network ? [`${key(kind)}:net:${perClient.network}`] : [])
       ];
-      const shares = [perClient?.cap ?? 0, (perClient?.cap ?? 0) * NETWORK_SHARES];
+      const shares = [perClient?.cap ?? 0, perClient?.networkCap ?? (perClient?.cap ?? 0) * NETWORK_SHARES];
       const [ok, score, scope] = (await redis.eval(RESERVE, keys.length, ...keys, now, now + ttlMs, cap, id, ttlMs, ...shares)) as [
         number,
         string?,

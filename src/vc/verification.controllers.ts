@@ -1,6 +1,6 @@
 import { randomBytes } from 'node:crypto';
 
-import { Body, Controller, Get, HttpCode, Inject, Logger, Param, Post, Req, Res, UseFilters } from '@nestjs/common';
+import { Body, Controller, Delete, Get, HttpCode, Inject, Logger, Param, Post, Req, Res, UseFilters } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { ApiTags } from '@nestjs/swagger';
 import { IsString, Matches } from 'class-validator';
@@ -21,10 +21,15 @@ const logger = new Logger('Verification');
 const KIND = 'vp-sessions';
 /** Sessions created in the last 30 minutes (their record and result stay readable that long). */
 const RECORDS_KIND = 'vp-session-records';
-/** Live sessions of one client (an IPv4 address or IPv6 /56; its /48: NETWORK_SHARES ×) inside the global cap (docs/vc-api.md §8). */
-export const SESSIONS_PER_CLIENT = 10;
-/** Sessions created in 30 minutes: per client, and globally per live session (the bound before places were freed early). */
-export const SESSION_RECORDS_PER_CLIENT = 100;
+/**
+ * Live sessions of one client (an IPv4 address or IPv6 /56; its /48: NETWORK_SHARES ×) inside the
+ * global cap (docs/vc-api.md §8). 40 since LG-26 (docs/adr/0011 addendum of 04/12/2026): the
+ * visitors of one room share one address, each holding the one session of an open dialog (the page
+ * cancels it when the dialog closes or makes a new code).
+ */
+export const SESSIONS_PER_CLIENT = 40;
+/** Sessions created in 30 minutes: per client (a room of 40 making up to 7 codes each), and globally per live session (the bound before places were freed early). */
+export const SESSION_RECORDS_PER_CLIENT = 300;
 export const SESSION_RECORDS_PER_LIVE_SESSION = SESSION_KEEP_SECONDS / SESSION_SECONDS;
 
 /** Session id → the id of its live place (5 minutes), so that a final response frees the place. */
@@ -134,6 +139,29 @@ export class VerificationSessionsController {
 
     throw apiError(404, 'NOT_FOUND', 'No such verification session.');
   }
+
+  /**
+   * Cancels a session that is not final (LG-26): its QR stops working and its live place is freed
+   * at once. The id is the session's bearer secret, as for reading it. A final, expired or already
+   * cancelled session is left as it is; the answer is its status either way; unknown: 404.
+   */
+  @Delete(':id')
+  @RateLimit('write')
+  async cancel(@Param('id') id: string) {
+    for (const verifier of this.verifiers.built()) {
+      if (!(await verifier.cancelSession(id))) continue;
+
+      const place = await this.places.take(id).catch(() => null);
+
+      if (place) await this.caps.release(KIND, place).catch(() => undefined);
+
+      return { id, status: 'expired' };
+    }
+
+    const session = await this.get(id);
+
+    return { id, status: session.status };
+  }
 }
 
 /**
@@ -181,7 +209,7 @@ export class Oid4vpController {
 
       const { outcome } = handled;
       // Ids and codes only, the session id as an 8-character prefix (it reads the result).
-      const what = outcome.final ? (outcome.ok ? 'verified' : 'failed') : 'refused';
+      const what = outcome.final ? (outcome.ok ? 'verified' : outcome.code === 'ACCESS_DENIED' ? 'declined' : 'failed') : 'refused';
 
       logger.log(`Presentation ${outcome.sessionId.slice(0, 8)}: ${what}${outcome.code ? ` (${outcome.code})` : ''}`);
 

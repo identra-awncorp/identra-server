@@ -32,7 +32,8 @@ const MINUTE = 60_000;
 export const RATE_LIMITS = {
   default: { limit: 300, ttl: MINUTE },
   login: { limit: 10, ttl: MINUTE },
-  sessionCreation: { limit: 30, ttl: MINUTE },
+  // 60 since LG-26: a room behind one address opening its 40 sessions within a minute (docs/adr/0011 addendum 04/12/2026).
+  sessionCreation: { limit: 60, ttl: MINUTE },
   // A venue's visitors share one NAT address; PIN guessing is bounded per offer (5 attempts).
   token: { limit: 120, ttl: MINUTE },
   write: { limit: 60, ttl: MINUTE },

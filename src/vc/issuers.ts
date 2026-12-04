@@ -33,13 +33,21 @@ export const offerOwnerKey = (offerId: string) => `owner:${offerId}`;
 
 /** Shares of one client (an IPv4 address or IPv6 /56; its /48: NETWORK_SHARES ×) inside the global caps (docs/vc-api.md §8). */
 export const NONCES_PER_CLIENT = 20;
-export const OFFERS_PER_CLIENT = 5;
 /**
- * Offers created in the last 30 minutes (their status stays readable that long): per client, and
- * globally per live offer. Not given back when an offer ends (its record stays readable), so the
- * share fits a class of about 40 behind one address creating two or three each.
+ * Live offers (LG-26, docs/adr/0010 addendum of 04/12/2026): per portal login session, and per
+ * address (an IPv4 address or IPv6 /48) for every session behind it. A room of about 40 on one
+ * Wi-Fi, each holding one or two codes, fits under the address ceiling; one session still holds
+ * at most 5, and one address at most 40 of the ISSUANCE_MAX_LIVE_OFFERS (500).
  */
-export const OFFER_RECORDS_PER_CLIENT = 100;
+export const OFFERS_PER_SESSION = 5;
+export const OFFERS_PER_ADDRESS = 40;
+/**
+ * Offers created in the last 30 minutes (their status stays readable that long): per session, per
+ * address, and globally per live offer. Not given back when an offer ends (its record stays
+ * readable), so the address ceiling fits a class of about 40 creating up to five each.
+ */
+export const OFFER_RECORDS_PER_SESSION = 20;
+export const OFFER_RECORDS_PER_ADDRESS = 200;
 export const OFFER_RECORDS_PER_LIVE_OFFER = 20;
 
 export const capKinds = (name: string) => ({
@@ -61,7 +69,10 @@ export interface HostedIssuer {
    * refused, the nonce is removed again. Its place is freed when a proof uses it, or after 5 minutes.
    */
   reserveNonce(cNonce: string, client: Client): Promise<Reservation>;
-  /** The same for a new offer (live and 30-minute caps); a refused offer leaves nothing in Redis. */
+  /**
+   * The same for a new offer (live and 30-minute caps), `client` a portal session within its address
+   * (portalClientOf); a refused offer leaves nothing in Redis.
+   */
   reserveOffer(offerId: string, client: Client): Promise<Reservation>;
 }
 
@@ -245,10 +256,10 @@ export const issuerProviders: Provider[] = [
           async reserveOffer(offerId, client) {
             const records = await caps.reserve(kinds.offerRecords, offerId, OFFER_STATUS_SECONDS, {
               cap: maxOffers * OFFER_RECORDS_PER_LIVE_OFFER,
-              perClient: { ...client, cap: OFFER_RECORDS_PER_CLIENT }
+              perClient: { ...client, cap: OFFER_RECORDS_PER_SESSION, networkCap: OFFER_RECORDS_PER_ADDRESS }
             });
             const live = records.ok
-              ? await caps.reserve(kinds.offers, offerId, OFFER_SECONDS, { cap: maxOffers, perClient: { ...client, cap: OFFERS_PER_CLIENT } })
+              ? await caps.reserve(kinds.offers, offerId, OFFER_SECONDS, { cap: maxOffers, perClient: { ...client, cap: OFFERS_PER_SESSION, networkCap: OFFERS_PER_ADDRESS } })
               : records;
 
             if (live.ok) return live;

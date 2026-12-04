@@ -6,8 +6,8 @@ import { after, before, describe, it } from 'node:test';
 
 import Redis from 'ioredis';
 
-import { clientOf, createLiveCaps, NETWORK_SHARES } from '../src/common/live-cap';
-import { NONCES_PER_CLIENT, OFFER_RECORDS_PER_CLIENT, OFFER_RECORDS_PER_LIVE_OFFER, OFFERS_PER_CLIENT } from '../src/vc/issuers';
+import { clientOf, createLiveCaps, NETWORK_SHARES, portalClientOf } from '../src/common/live-cap';
+import { NONCES_PER_CLIENT, OFFER_RECORDS_PER_ADDRESS, OFFER_RECORDS_PER_LIVE_OFFER, OFFER_RECORDS_PER_SESSION, OFFERS_PER_ADDRESS, OFFERS_PER_SESSION } from '../src/vc/issuers';
 import { SESSION_RECORDS_PER_CLIENT, SESSION_RECORDS_PER_LIVE_SESSION, SESSIONS_PER_CLIENT } from '../src/vc/verification.controllers';
 import { adjustableClock } from './e2e-world';
 
@@ -107,8 +107,6 @@ const in48 = (net: number, i: number) => `2001:db8:${net.toString(16)}:${(i << 8
 
 describe('one IPv6 /48 (256 /56s) against the production caps', () => {
   const production = [
-    ['offers', 500, OFFERS_PER_CLIENT],
-    ['offer records', 500 * OFFER_RECORDS_PER_LIVE_OFFER, OFFER_RECORDS_PER_CLIENT],
     ['nonces', 2000, NONCES_PER_CLIENT],
     ['verification sessions', 2000, SESSIONS_PER_CLIENT],
     ['session records', 2000 * SESSION_RECORDS_PER_LIVE_SESSION, SESSION_RECORDS_PER_CLIENT]
@@ -200,4 +198,33 @@ describe('one IPv6 /48 (256 /56s) against the production caps', () => {
     await caps.clear(k);
     assert.deepEqual(await keysOf(k), []);
   });
+});
+
+// LG-26: offers are shared per portal login session, inside a ceiling per address (IPv4 or IPv6 /48).
+describe('portal offers: per session, inside a ceiling per address (production numbers)', () => {
+  for (const [name, cap, perSession, perAddress] of [
+    ['offers', 500, OFFERS_PER_SESSION, OFFERS_PER_ADDRESS],
+    ['offer records', 500 * OFFER_RECORDS_PER_LIVE_OFFER, OFFER_RECORDS_PER_SESSION, OFFER_RECORDS_PER_ADDRESS],
+  ] as const) {
+    it(`${name}: a room of ${perAddress} sessions on one IPv4 address each gets one; the next is refused; one session holds ${perSession} from anywhere`, async () => {
+      const k = kind();
+      const reserve = (id: string, session: string, ip: string) => caps.reserve(k, id, 300, { cap, perClient: { ...portalClientOf(session, ip), cap: perSession, networkCap: perAddress } });
+      const room = await Promise.all(Array.from({ length: perAddress }, (_, n) => reserve(`r${n}`, `visitor-${n}`, '198.51.100.7')));
+
+      assert.ok(room.every((r) => r.ok), 'before LG-26 the sixth visitor was refused');
+      assert.deepEqual((await reserve('late', 'visitor-late', '198.51.100.7')).ok, false, 'the address ceiling');
+      const roaming = await Promise.all(Array.from({ length: perSession + 3 }, (_, n) => reserve(`m${n}`, 'one-session', `192.0.2.${n + 1}`)));
+
+      assert.equal(roaming.filter((r) => r.ok).length, perSession, 'a session keeps its own share whatever address it comes from');
+    });
+
+    it(`${name}: 256 /56s of one /48, one session each, get ${perAddress} in all; another address is still served`, async () => {
+      const k = kind();
+      const reserve = (id: string, session: string, ip: string) => caps.reserve(k, id, 300, { cap, perClient: { ...portalClientOf(session, ip), cap: perSession, networkCap: perAddress } });
+      const attack = await Promise.all(Array.from({ length: 256 }, (_, n) => reserve(`a${n}`, `s${n}`, in48(0xab, n))));
+
+      assert.equal(attack.filter((r) => r.ok).length, Math.min(256, perAddress));
+      assert.ok((await reserve('v4', 'victim', '192.0.2.200')).ok);
+    });
+  }
 });

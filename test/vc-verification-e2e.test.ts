@@ -13,6 +13,7 @@ import { NestExpressApplication } from '@nestjs/platform-express';
 
 import { PrismaService } from '../src/infrastructure/prisma/prisma.service';
 import { RedisService } from '../src/infrastructure/redis/redis.service';
+import { SESSIONS_PER_CLIENT } from '../src/vc/verification.controllers';
 import { VERIFIER_CLOCK } from '../src/vc/verifiers';
 import { adjustableClock, call, issueDiplomaTo, keysDir, LOCAL, login, newWallet, PORT } from './e2e-world';
 import { createTestApp, demoPkiDir, PROVISION_ENV, uniqueIp } from './helpers';
@@ -229,8 +230,8 @@ describe('negative paths over real HTTP', () => {
     assert.deepEqual([extra.status, extra.body.code], [400, 'VALIDATION_FAILED']);
   });
 
-  it('a client holds at most 10 live sessions (then 429 RATE_LIMITED with Retry-After)', async () => {
-    for (let i = 0; i < 10; i += 1) assert.equal((await createSession('203.0.113.160')).status, 201);
+  it(`a client holds at most ${SESSIONS_PER_CLIENT} live sessions (then 429 RATE_LIMITED with Retry-After)`, async () => {
+    for (let i = 0; i < SESSIONS_PER_CLIENT; i += 1) assert.equal((await createSession('203.0.113.160')).status, 201, `session ${i + 1}`);
 
     const limited = await createSession('203.0.113.160');
     assert.deepEqual([limited.status, limited.body.code], [429, 'RATE_LIMITED']);
@@ -303,5 +304,65 @@ describe('no personal data at rest after a verified session', () => {
       `no-PII-at-rest (verification): ${columns.length} text/json columns, hits only in DemoPortalAccount.profile; ` +
         `${found.length} Redis result keys held the name (TTL ≤ 1800 s), 0 after expiry; ${logs.length} log lines, 0 with claims`
     );
+  });
+});
+
+describe('LG-14, LG-16, LG-17, LG-26 over real HTTP', () => {
+  let wallet: ReturnType<typeof newWallet>;
+  let cred = '';
+
+  before(async () => {
+    wallet = newWallet();
+    cred = await issueDiplomaTo(wallet.wallet);
+  });
+
+  it('LG-26: DELETE cancels an open session (its QR stops working, its place is free at once); a final one keeps its status; unknown: 404', async () => {
+    const ip = '203.0.113.170';
+    const open: string[] = [];
+
+    for (let i = 0; i < SESSIONS_PER_CLIENT; i += 1) open.push((await createSession(ip)).body.id);
+    assert.equal((await createSession(ip)).status, 429);
+
+    const first = await createSession();
+    const cancelled = await call('DELETE', `/v1/verification/sessions/${open[0]}`);
+    assert.deepEqual([cancelled.status, cancelled.body], [200, { id: open[0], status: 'expired' }]);
+    assert.equal((await session(open[0]!)).body.status, 'expired');
+    assert.equal((await createSession(ip)).status, 201, 'the place was freed at once');
+
+    const resolved = await wallet.wallet.presentations.resolve(first.body.qr);
+    assert.ok(resolved.ok);
+    await call('DELETE', `/v1/verification/sessions/${first.body.id}`);
+    assert.deepEqual(await wallet.wallet.presentations.submit(resolved.request, { credentialId: cred, claimSetIndex: 1 }), { ok: false, code: 'VERIFIER_ERROR' }, 'a cancelled session accepts nothing');
+    assert.deepEqual(await wallet.wallet.presentations.resolve(first.body.qr), { ok: false, code: 'REQUEST_EXPIRED' });
+
+    const done = await createSession();
+    const r = await wallet.wallet.presentations.resolve(done.body.qr);
+    assert.ok(r.ok);
+    assert.deepEqual(await wallet.wallet.presentations.submit(r.request, { credentialId: cred, claimSetIndex: 1 }), { ok: true });
+    assert.deepEqual((await call('DELETE', `/v1/verification/sessions/${done.body.id}`)).body, { id: done.body.id, status: 'verified' });
+    assert.equal((await session(done.body.id)).body.status, 'verified');
+    assert.equal((await call('DELETE', `/v1/verification/sessions/${'A'.repeat(22)}`)).status, 404);
+  });
+
+  it('LG-14: the wallet declines: the session reads declined without a result', async () => {
+    const created = await createSession();
+    const r = await wallet.wallet.presentations.resolve(created.body.qr);
+    assert.ok(r.ok);
+    assert.deepEqual(await wallet.wallet.presentations.decline(r.request), { ok: true, notified: true });
+    const s = (await session(created.body.id)).body;
+    assert.deepEqual([s.status, 'result' in s], ['declined', false]);
+  });
+
+  it('LG-17: a second wallet answering an answered session is told REQUEST_ANSWERED; the result stays the first one', async () => {
+    const other = newWallet();
+    const otherCred = await issueDiplomaTo(other.wallet, 'sv002');
+    const created = await createSession();
+    const a = await wallet.wallet.presentations.resolve(created.body.qr);
+    const b = await other.wallet.presentations.resolve(created.body.qr);
+    assert.ok(a.ok && b.ok);
+    assert.deepEqual(await wallet.wallet.presentations.submit(a.request, { credentialId: cred, claimSetIndex: 1 }), { ok: true });
+    const result = (await session(created.body.id)).body.result;
+    assert.deepEqual(await other.wallet.presentations.submit(b.request, { credentialId: otherCred, claimSetIndex: 1 }), { ok: false, code: 'REQUEST_ANSWERED' });
+    assert.deepEqual((await session(created.body.id)).body.result, result);
   });
 });

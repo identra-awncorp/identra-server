@@ -12,14 +12,16 @@ import { MAX_RESPONSE_ATTEMPTS } from '@identra/sdk-server';
 import { PrismaService } from '../src/infrastructure/prisma/prisma.service';
 import { RedisService } from '../src/infrastructure/redis/redis.service';
 import { HealthService } from '../src/modules/health/health.service';
-import { NONCES_PER_CLIENT, OFFERS_PER_CLIENT } from '../src/vc/issuers';
+import { RATE_LIMITS } from '../src/common/rate-limit';
+import { NONCES_PER_CLIENT, OFFERS_PER_SESSION } from '../src/vc/issuers';
 import { ISSUER_CLOCK } from '../src/vc/vc.providers';
 import { SESSION_RECORDS_PER_CLIENT, SESSIONS_PER_CLIENT } from '../src/vc/verification.controllers';
 import { HostedVerifiers, VERIFIER_CLOCK, VERIFIERS } from '../src/vc/verifiers';
 import { adjustableClock } from './e2e-world';
 import { createTestApp, portalLogin, seedPortalAccounts, testKeysDir } from './helpers';
 
-const CAP = 50;
+// Above two clients' full shares (SESSIONS_PER_CLIENT, 40 since LG-26).
+const CAP = 100;
 const NONCE_CAP = 50;
 const OFFER_CAP = 8;
 // Only ever moved forward here: moving back would leave live entries scored in the future.
@@ -152,8 +154,8 @@ describe('per-client share of live verification sessions', () => {
   it('the per-client rate limit counts an IPv6 /64 as one client', async () => {
     await clearRateLimits();
 
-    for (let i = 0; i < 30; i += 1) {
-      // The live share (per /56) is freed every 10, so only the rate limit (per /64) can refuse.
+    for (let i = 0; i < RATE_LIMITS.sessionCreation.limit; i += 1) {
+      // The live share (per /56) is freed every SESSIONS_PER_CLIENT, so only the rate limit (per /64) can refuse.
       if (i % SESSIONS_PER_CLIENT === 0) verifierClock.advance(301);
 
       const res = await createSessionFrom(`2001:db8:1:2:${i.toString(16)}::1`);
@@ -199,7 +201,7 @@ describe('a final verification session gives its live place back (classroom NAT)
 
     // Freeing live places does not buy more: creations stop at the 30-minute share.
     for (let created = SESSIONS_PER_CLIENT + 1; created < SESSION_RECORDS_PER_CLIENT; created += 1) {
-      if (created % 25 === 0) await clearRateLimits(); // the 30/min creation limit is not what is tested
+      if (created % 25 === 0) await clearRateLimits(); // the per-minute creation limit is not what is tested
       await finish(open.shift()!.qr);
       open.push((await createSessionFrom(ip).expect(201)).body);
     }
@@ -250,23 +252,28 @@ describe('caps on live offers (M17: the school portal)', () => {
   const statusRecords = async () => (await redis().keys('state:vci:*:status:*')).length;
   const offerFrom = (token: string, ip: string) => http().post('/v1/demo/school/offers').auth(token, { type: 'bearer' }).set('X-Forwarded-For', ip);
 
-  it(`a client holds ${OFFERS_PER_CLIENT} live offers (then 429), everybody ${OFFER_CAP} (then 503); refused offers leave nothing; a cancelled one frees its place`, async () => {
+  it(`a login session holds ${OFFERS_PER_SESSION} live offers (then 429, from any address), everybody ${OFFER_CAP} (then 503); refused offers leave nothing; a cancelled one frees its place`, async () => {
     issuerClock.advance(601);
     await clearRateLimits();
     const token = await portalLogin(app, 'sv001');
     const records = await statusRecords();
     const created: string[] = [];
 
-    for (let i = 0; i < OFFERS_PER_CLIENT; i += 1) created.push((await offerFrom(token, '203.0.113.30').expect(201)).body.offerId);
+    for (let i = 0; i < OFFERS_PER_SESSION; i += 1) created.push((await offerFrom(token, '203.0.113.30').expect(201)).body.offerId);
 
     const own = await offerFrom(token, '203.0.113.30').expect(429);
 
     assert.equal(own.body.code, 'RATE_LIMITED');
     assert.ok(Number(own.headers['retry-after']) > 500, own.headers['retry-after']);
+    await offerFrom(token, '203.0.113.31').expect(429); // LG-26: the share is the session's, not the address's
 
-    for (let i = OFFERS_PER_CLIENT; i < OFFER_CAP; i += 1) created.push((await offerFrom(token, `203.0.113.${31 + i}`).expect(201)).body.offerId);
+    // Other visitors behind the SAME address are not refused at the sixth offer (LG-26).
+    const other = await portalLogin(app, 'sv001');
 
-    const full = await offerFrom(token, '203.0.113.99').expect(503);
+    for (let i = OFFERS_PER_SESSION; i < OFFER_CAP; i += 1) created.push((await offerFrom(other, '203.0.113.30').expect(201)).body.offerId);
+
+    const third = await portalLogin(app, 'sv002');
+    const full = await offerFrom(third, '203.0.113.99').expect(503);
 
     assert.equal(full.body.code, 'UNAVAILABLE');
     assert.ok(Number(full.headers['retry-after']) > 500, full.headers['retry-after']);
@@ -274,7 +281,7 @@ describe('caps on live offers (M17: the school portal)', () => {
 
     await http().delete(`/v1/demo/school/offers/${created[0]}`).auth(token, { type: 'bearer' }).expect(200);
     await offerFrom(token, '203.0.113.30').expect(201);
-    await offerFrom(token, '203.0.113.99').expect(503);
+    await offerFrom(third, '203.0.113.99').expect(503);
     assert.equal(await redis().zcard('state:live:vci-offers:truong-mau'), OFFER_CAP);
   });
 });

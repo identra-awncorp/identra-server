@@ -110,7 +110,7 @@ proof type `jwt` with ES256).
 | `GET /.well-known/openid-credential-issuer/issuers/:name` | Credential Issuer metadata |
 | `GET /.well-known/oauth-authorization-server/issuers/:name` | Authorization Server metadata |
 | `GET /issuers/:name/jwks` | Keys that sign access tokens |
-| `GET /issuers/:name/offers/:offerId` | Credential Offer by reference; `404` once expired or used |
+| `GET /issuers/:name/offers/:offerId` | Credential Offer by reference; once gone `404 { "error": "offer_locked" }` when five wrong PINs ended it (LG-13), else `404 { "error": "not_found" }` (expired, used, cancelled) |
 | `POST /issuers/:name/token` | Pre-authorized code + `tx_code` → access token (300 s) |
 | `POST /issuers/:name/nonce` | `c_nonce` (300 s, single use). Unauthenticated (OpenID4VCI 1.0 §7). `429 temporarily_unavailable` with `Retry-After` while this client holds 20 unused nonces, `503 temporarily_unavailable` with `Retry-After` while all clients together hold the global cap (section 8) |
 | `POST /issuers/:name/credential` | Proof of possession → `{ credentials: [{ credential }] }`, encrypted when the wallet asks |
@@ -124,14 +124,19 @@ Rules:
 - `:name` is an OpenID4VCI issuer (`truong-mau`, and `truong-mau-certnet` with DPKI
   configured); every other name, the product issuers included, is `404 not_found`. A hosted
   issuer that cannot sign at the moment answers `503 temporarily_unavailable`.
-- One credential per access token. The proof JWT must be
+- One credential per access token. The same credential request sent again with the same
+  (already spent) access token, by the same proof key with the same `c_nonce` (a wallet whose
+  answer was lost resends the very request) gets the SAME credential again while the token lives
+  (300 s); anything else with a spent token stays `401 invalid_token` (LG-02, ADR-0010 addendum of
+  04/12/2026). The credential is kept for that only in Redis, encrypted under a key derived from the
+  token. The proof JWT must be
   `typ: openid4vci-proof+jwt`, ES256, header `jwk`, `aud` = issuer identifier,
   `nonce` = an unused `c_nonce`. Its key becomes `cnf.jwk`.
 - Credential response encryption (ECDH-ES, A256GCM or A128GCM) is supported and
   the wallet uses it; per OpenID4VCI 1.0 the request is then encrypted too.
 - The server stores which student and which status-list entry a credential
   belongs to, and the thumbprint of its `cnf` key. It does not store the
-  credential or its disclosures.
+  credential or its disclosures (beyond the sealed copy above, for the token's 300 s).
 
 ### DID issuer `truong-mau-certnet` (DPKI, ADR-0020)
 
@@ -189,8 +194,8 @@ even of the same account, does not see, poll, cancel or revoke it (it gets `404`
 | Method and path | Auth | Body | Success | Errors |
 |---|---|---|---|---|
 | `POST /v1/demo/school/login` | none, rate limited | `{ username, password, issuer? }` | `201 { token, expiresAt, serverTime, role: "student" \| "registrar", issuer, profile }` | `400 VALIDATION_FAILED`, `401 INVALID_CREDENTIALS`, `429 RATE_LIMITED` (also the registrar account from a client with 10 wrong passwords in 15 minutes, or from everyone after 500; section 8), `503 UNAVAILABLE` (also when the server is hashing too many passwords at once; retry after `Retry-After`) |
-| `POST /v1/demo/school/offers` | student | none | `201 { offerId, offerUri, txCode, expiresAt, serverTime }` | `403 FORBIDDEN` (registrar), `429 RATE_LIMITED` (this client already holds 5 live offers, or created 100 in the last 30 minutes; an IPv6 /48: 4 times that), `503 UNAVAILABLE` (all clients together hold the cap); both with `Retry-After` |
-| `GET /v1/demo/school/offers/:offerId` | student, the session that created it | none | `200 { status: "pending" \| "issued" \| "expired", serverTime }` | `404 NOT_FOUND` (unknown, older than 30 minutes, or another session's) |
+| `POST /v1/demo/school/offers` | student | none | `201 { offerId, offerUri, txCode, expiresAt, serverTime }` | `403 FORBIDDEN` (registrar), `429 RATE_LIMITED` (this login session already holds 5 live offers or created 20 in the last 30 minutes, or its address, an IPv4 address or IPv6 /48, holds 40 live / created 200 for all its sessions: LG-26), `503 UNAVAILABLE` (all clients together hold the cap); both with `Retry-After` |
+| `GET /v1/demo/school/offers/:offerId` | student, the session that created it | none | `200 { status: "pending" \| "issued" \| "expired" \| "locked", serverTime }`; `locked` (LG-13): five wrong PINs ended it (someone holding the QR tried PINs) | `404 NOT_FOUND` (unknown, older than 30 minutes, or another session's) |
 | `DELETE /v1/demo/school/offers/:offerId` | student, the session that created it | none | `200 { offerId, status: "expired" \| "issued", serverTime }`: a pending offer is cancelled (its code stops working, its place is freed); an issued one stays issued; repeating it is harmless | `404 NOT_FOUND` as above |
 | `GET /v1/demo/school/credentials?limit&cursor` | student or registrar | none | `200 { items: [{ id, studentCode, studentName, issuedAt, status, canRevoke }], nextCursor }`, newest first, `limit` 1–100 (default 50), `nextCursor` `null` on the last page | `400 VALIDATION_FAILED` (limit, cursor) |
 | `POST /v1/demo/school/credentials/:credentialId/revoke` | student, the session the credential was issued in | none | `200 { id, status: "revoked", updatedAt }` | `403 FORBIDDEN` (registrar: use section 3), `404 NOT_FOUND` (unknown, another session's or another student's), `409 CONFLICT` (already revoked), `503 UNAVAILABLE` |
@@ -259,10 +264,11 @@ a client cannot ask for arbitrary claims.
 
 | Method and path | Auth | Purpose |
 |---|---|---|
-| `POST /v1/verification/sessions` `{ verifier, scenario }` | none, rate limited (section 8) | `201 { id, qr, expiresAt, serverTime }`, `Cache-Control: no-store` (the `id` reads the result); `400 VALIDATION_FAILED` for a malformed body, `404 NOT_FOUND` for an unknown verifier or scenario (neither uses any capacity); `429 RATE_LIMITED` with `Retry-After` while this client holds 10 open sessions or created 100 in the last 30 minutes (an IPv6 /48: 4 times that; a session's place is freed once it is final); `503 UNAVAILABLE` with `Retry-After` while the verifier is not in a valid trust list or all clients together hold the cap |
+| `POST /v1/verification/sessions` `{ verifier, scenario }` | none, rate limited (section 8) | `201 { id, qr, expiresAt, serverTime }`, `Cache-Control: no-store` (the `id` reads the result); `400 VALIDATION_FAILED` for a malformed body, `404 NOT_FOUND` for an unknown verifier or scenario (neither uses any capacity); `429 RATE_LIMITED` with `Retry-After` while this client holds 40 open sessions or created 300 in the last 30 minutes (an IPv6 /48: 4 times that; a session's place is freed once it is final or cancelled); `503 UNAVAILABLE` with `Retry-After` while the verifier is not in a valid trust list or all clients together hold the cap |
 | `GET /v1/verification/sessions/:id` | knowledge of `id` | Session state and result |
+| `DELETE /v1/verification/sessions/:id` | knowledge of `id`, rate limited as writes | Cancels a session that is not final (LG-26): its QR stops working, it reads `expired`, its place is freed at once → `200 { id, status: "expired" }`. A final, expired or already cancelled session is untouched → `200 { id, status: <its status> }`; unknown → `404 NOT_FOUND`. The page calls it when its dialog closes or it makes a new code |
 | `GET /oid4vp/request/:requestId` | none | `200 application/oauth-authz-req+jwt` (signed Request Object with `x5c`) |
-| `POST /oid4vp/response/:requestId` | none | `direct_post.jwt` body `response=<JWE>` → `200 {}`; a refused response `400 invalid_request`; refused only because the issuer's DID could not be resolved now `503 issuer_registry_unavailable` with `Retry-After` (below) |
+| `POST /oid4vp/response/:requestId` | none | `direct_post.jwt` body `response=<JWE>` → `200 {}`; a refused response `400 invalid_request`; refused only because the issuer's DID could not be resolved now `503 issuer_registry_unavailable` with `Retry-After` (below); after the session is final: the body that made it final again → `200 {}`, any other → `400 already_answered` (below) |
 
 - `qr` = `openid4vp://?client_id=<client_id>&request_uri=<api>/oid4vp/request/<requestId>`.
   `id` and `requestId` are independent random values: the QR never reveals the
@@ -273,8 +279,18 @@ a client cannot ask for arbitrary claims.
   signature, or holder binding) gets `400 invalid_request` (or the `503` below), leaves the
   session open and counts toward 10 refused responses per request; the 10th ends the session
   `failed` / `TOO_MANY_ATTEMPTS`. The first response that passes them finalises the session, as
-  `verified` or `failed` (revoked, untrusted issuer, query not satisfied); every later response
-  for that request is `400`.
+  `verified` or `failed` (revoked, untrusted issuer, query not satisfied). Every later response
+  for that request (LG-16, LG-17): the very body that made it final (a wallet whose answer was
+  lost sends it again) → `200 {}` again, nothing re-evaluated; any other body → `400 { "error":
+  "already_answered" }` (another wallet answered first); neither counts. A session ended by the 10
+  refused responses, cancelled or expired has no such body: `400 invalid_request`.
+- Declining (LG-14): the OpenID4VP error response, sent like a response (a JWE to the session key)
+  whose plaintext is exactly `{ "error": "access_denied", "state": "<the request's state>" }`
+  (optionally `error_description`), makes the session final as `declined`, without `result`, and
+  is answered `200 {}`. Only someone who fetched the request object can send it (it needs the
+  session key and `state`), but anyone holding the QR can: `declined` says nothing about any
+  credential and the page must not present it as such. Anything else that is not a presentation
+  is refused and counted as above.
 - Scenario `ung-tuyen`: DCQL for one `dc+sd-jwt` credential of the diploma
   `vct`; `claim_sets` option 1 = `ho_ten`, `nganh`, `hang_tot_nghiep`,
   `nam_tot_nghiep`; option 2 = `ho_ten`, `nganh`.
@@ -283,7 +299,7 @@ a client cannot ask for arbitrary claims.
 ```json
 {
   "id": "…",
-  "status": "pending | request_retrieved | verified | failed | expired",
+  "status": "pending | request_retrieved | verified | failed | declined | expired",
   "verifier": { "name": "…" },
   "expiresAt": "…",
   "result": {
@@ -297,7 +313,7 @@ a client cannot ask for arbitrary claims.
 }
 ```
 
-  `result` is absent (not `null`) until the session is final. `verified` means
+  `result` is absent (not `null`) until the session is final, and on `declined`. `verified` means
   `result.ok` is `true`, `failed` means it is `false`; `claims`, `trustPath` and the issuer
   exist only when `ok`. `trustPath` says how the issuer was recognised: `x509` (a certificate
   in the trust list) with `issuer: { maToChuc, ten }` and nothing else (the X.509 result has
@@ -410,13 +426,13 @@ canonical origin, in-process; it never fetches a status list from another host.
 
 Per client and per route. A client of the rate limits is the IP address nginx passes on; an
 IPv6 /64 counts as one client (GraphQL's cost limiter too). Login 10/min, session creation
-30/min, token endpoint 120/min (visitors of a venue share one NAT address; PIN guessing is
+60/min (30 before LG-26: a room behind one address opens its 40 sessions within a minute), token endpoint 120/min (visitors of a venue share one NAT address; PIN guessing is
 bounded by the 5 attempts per offer, section 4), other writes 60/min, reads 300/min (polling a
 session once per second and an offer every two seconds stays well inside). The public signed
 resources of section 3 and the product events allow 1200/min: verifiers behind one address
 fetch them, and they are cacheable. On the routes that create state or cost CPU, an IPv6 **/48**
 (65,536 /64s, free from tunnel brokers) also has a budget of **4 clients**: sign-in (portal and
-app) 40/min, session creation 120/min, token 480/min, other writes (offers and their cancelling,
+app) 40/min, session creation 240/min, token 480/min, other writes (offers and their cancelling,
 nonces, credentials, portal writes, wallet responses, status changes, product events) 240/min.
 Reads (session and offer polling, listings, health) and the public resources have no /48 budget:
 the phones of one mobile carrier can share a /48 pool, and each polls on its own. IPv4 has no
@@ -448,11 +464,11 @@ scenario, session) before it reserves anything; a refused one stores nothing.
 
 | State | Global cap (env, default) | Per IPv4 / IPv6 /56 | Per IPv6 /48 | A place is freed | Redis bytes each | Worst case |
 |---|---|---|---|---|---|---|
-| Verification session, until final or 5 minutes (signed request object, session key, record) | `VERIFICATION_MAX_LIVE_SESSIONS`, 2000 | 10 | 40 | when a wallet's response makes it final (verified, failed, or 10 refused responses: the result is stored and the request object deleted), or after 5 minutes | ≈ 7.4 KB (measured) | 2000 × 7.4 KB ≈ 15 MB |
-| Verification session created in the last 30 minutes (record, retrieved marker, result) | 6 × `VERIFICATION_MAX_LIVE_SESSIONS` = 12 000 | 100 | 400 | after 30 minutes (never earlier: freeing live places early cannot buy more) | ≈ 0.3–1.2 KB (measured) | 12 000 × 1.2 KB ≈ 14 MB |
+| Verification session, until final or 5 minutes (signed request object, session key, record) | `VERIFICATION_MAX_LIVE_SESSIONS`, 2000 | 40 | 160 | when a wallet's response makes it final (verified, failed, declined, or 10 refused responses: the result is stored and the request object deleted), when the page cancels it (`DELETE`), or after 5 minutes | ≈ 7.4 KB (measured) | 2000 × 7.4 KB ≈ 15 MB |
+| Verification session created in the last 30 minutes (record, retrieved marker, result) | 6 × `VERIFICATION_MAX_LIVE_SESSIONS` = 12 000 | 300 | 1200 | after 30 minutes (never earlier: freeing live places early cannot buy more) | ≈ 0.3–1.2 KB (measured) | 12 000 × 1.2 KB ≈ 14 MB |
 | `c_nonce` (5 minutes) | `ISSUANCE_MAX_LIVE_NONCES` per issuer, 2000 | 20 | 80 | when a proof uses it, or after 5 minutes | ≈ 0.45 KB (measured) | ≈ 0.9 MB |
-| Offer, first 10 minutes (offer, code) | `ISSUANCE_MAX_LIVE_OFFERS` per issuer, 500 | 5 | 20 | when redeemed (token endpoint), cancelled (`DELETE`, five wrong PINs, restart) or after 10 minutes | ≈ 1.4 KB (measured) | ≈ 0.7 MB |
-| Offer created in the last 30 minutes (status and portal records) | 20 × `ISSUANCE_MAX_LIVE_OFFERS` = 10 000 | 100 | 400 | after 30 minutes (its status stays readable that long, also once redeemed or cancelled) | ≈ 0.6 KB (status 0.4 + portal owner record 0.18, measured) | ≈ 6 MB |
+| Offer, first 10 minutes (offer, code) | `ISSUANCE_MAX_LIVE_OFFERS` per issuer, 500 | per portal login session 5, inside 40 per address (IPv4 address or IPv6 /48) for all its sessions (LG-26) | (the address ceiling) | when redeemed (token endpoint), cancelled (`DELETE`, five wrong PINs, restart) or after 10 minutes | ≈ 1.4 KB (measured) | ≈ 0.7 MB |
+| Offer created in the last 30 minutes (status and portal records) | 20 × `ISSUANCE_MAX_LIVE_OFFERS` = 10 000 | per portal login session 20, inside 200 per address (LG-26) | (the address ceiling) | after 30 minutes (its status stays readable that long, also once redeemed or cancelled) | ≈ 0.6 KB (status 0.4 + portal owner record 0.18, measured) | ≈ 6 MB |
 | Bookkeeping of the caps (sorted sets, owner hash; a session's place id) | one entry per place above, 26 500 | | | with its place | ≈ 0.38 KB per place for IPv4, 0.70 KB for IPv6 (both measured, every client distinct, each IPv6 client its own /48); 0.14 KB per open session | ≤ 26 500 × 0.70 KB + 0.3 MB ≈ 19 MB |
 | Portal session (30 minutes; only successful sign-ins) | none: bounded by the sign-in rate, at most two password hashes at once on the api's 0.75 CPU (≈ 30 ms each, measured) ≈ 25 sign-ins/s, so ≤ 45 000 in 30 minutes | (login limits above) | | after 30 minutes | ≈ 0.24 KB (measured) | ≈ 11 MB |
 

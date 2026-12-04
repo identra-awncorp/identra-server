@@ -110,10 +110,13 @@ describe('negative paths over real HTTP', () => {
       codes.push(r.ok ? 'ok' : r.code);
     }
 
-    assert.deepEqual(codes, ['TX_CODE_WRONG', 'TX_CODE_WRONG', 'TX_CODE_WRONG', 'TX_CODE_WRONG', 'OFFER_EXPIRED']);
+    // LG-13: both sides learn the code was locked by wrong PINs, not that it expired.
+    assert.deepEqual(codes, ['TX_CODE_WRONG', 'TX_CODE_WRONG', 'TX_CODE_WRONG', 'TX_CODE_WRONG', 'OFFER_LOCKED']);
     const right = await wallet.offers.accept(resolved.offer, { txCode: offer.txCode });
-    assert.equal(!right.ok && right.code, 'OFFER_EXPIRED');
-    assert.equal((await offerState(student, offer.offerId)).body.status, 'expired');
+    assert.equal(!right.ok && right.code, 'OFFER_LOCKED');
+    assert.equal((await offerState(student, offer.offerId)).body.status, 'locked');
+    const later = await newWallet().wallet.offers.resolve(offer.offerUri);
+    assert.equal(!later.ok && later.code, 'OFFER_LOCKED', 'the student scanning afterwards');
   });
 
   it('an offer older than 10 minutes is expired', async (t) => {
