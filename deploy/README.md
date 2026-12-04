@@ -123,18 +123,24 @@ carry `trustPath: "x509"`; `POST /v1/demo/school/login` accepts an optional `iss
 unknown field used to be `400`) and its response has a new `issuer` field; a credential signed
 with a `did:` `kid` is still refused, with a different internal code in the log line; the image
 contains the registration script (`dist/src/scripts/certnet-register.js`, never run by the
-server). Unchanged: no new route is reachable, no outbound request is made, no database
-migration, no new dependency, `/v1/health` as before.
+server) and the five signing libraries only it loads (`@noble/curves`, `@noble/hashes`,
+`@scure/bip32`, `@scure/bip39`, `@scure/base`, MIT, exact versions). Unchanged: no new route is
+reachable, no outbound request is made, no database migration, no new module loaded by the
+server, `/v1/health` as before.
 
 For when it is enabled (README, "DID trust path"): its keys are
 `orgs/truong-mau-certnet/did.key.pem` (mode 600, like every key) and `did.json`, written by
 `npm run certnet:register` (once per environment, against the gateway of that environment;
-`-- did` and `-- recognise` run the issuer's and the accrediting body's step separately). Then
+`-- did` and `-- recognise` run the issuer's and the accrediting body's step separately;
+`recognise` is refused in production). The script signs CertNet transactions itself (contract
+0.2.0, non-custodial) with `orgs/truong-mau-certnet/certnet-account.key`, the issuer's CertNet
+account and the DID's controller on CertNet: a secp256k1 key file next to the DID key, mode 600,
+backed up like it (losing it means losing control of the DID), never read by the server. Then
 production refuses to start without them, as for any hosted organisation, and
 `/v1/health` gains `dpki: { status, network }`. `CERTNET_GATEWAY_LOCAL_URL` is refused in
 production. The gateway URL is trusted configuration (its answers are unsigned). Production also
-refuses `CERTNET_NETWORK=local`: a local network's trust registry is unauthenticated, so anyone
-can record any DID as a recognised school there, and a verifier reading it would accept anyone's
+refuses `CERTNET_NETWORK=local`: a local network's Root Authority, and so who may record a DID
+as a recognised school there, is whoever runs it, and a verifier reading it would accept anyone's
 diplomas. `demo:provision` then also needs `DEMO_PORTAL_REGISTRAR_PASSWORD_CERTNET`, the second
 school's registrar password (private, at least 20 characters, different from the other two). A deployment that ran `demo:provision` with CertNet configured before this variable existed keeps the second school's registrar on the first school's password until `demo:provision` runs again.
 

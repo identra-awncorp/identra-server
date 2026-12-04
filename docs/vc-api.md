@@ -150,9 +150,20 @@ production deployment yet.
 - Its status lists are `<api>/issuers/truong-mau-certnet/status/<n>` (section 3), signed with
   the same DID key (header `kid`, no `x5c`): CertNet holds one key per DID for now.
 - Its keys are `orgs/truong-mau-certnet/did.key.pem` and `did.json`, written by
-  `npm run certnet:register`, which also registers the DID and its recognition with the gateway
-  (README). It is not in the trust list. With DPKI configured but no usable DID key, production
-  refuses to start and elsewhere its routes answer `503` (as for every hosted organisation).
+  `npm run certnet:register`, which also registers the DID on CertNet and, on test deployments,
+  its recognition (README, "DID trust path"). The server reads only those two files. The script
+  follows CertNet's contract 0.2.0 (`docs/certnet/spec-2026-12-03/` in the umbrella repository):
+  the gateway holds no key, so every write is a Prepare that returns an unsigned Cosmos
+  transaction, signed by the script (secp256k1, `SIGN_MODE_DIRECT`) and sent to
+  `POST /v1/tx/broadcast`. Its signing keys are files of their own, never read by the server:
+  `orgs/truong-mau-certnet/certnet-account.key` (the account that creates the DID and becomes its
+  controller on CertNet; losing it means losing control of the DID) and, for the recognition, the
+  accrediting body's key given by `CERTNET_ACCREDITOR_KEY_FILE`. The script signs only messages
+  in protobuf-`Any` form `{ typeUrl, value }`: the contract does not define `messages` and
+  CertNet's protobuf message definitions are not in its package, so any other form stops the
+  script before anything is signed. It is not in the trust list. With DPKI configured but no
+  usable DID key, production refuses to start and elsewhere its routes answer `503` (as for every
+  hosted organisation).
 - `/v1/health` has `services.dpki: { status, network }` only when DPKI is configured: `up`
   while the DID issuer can sign, `down` otherwise. The gateway is never asked for it.
 
@@ -280,9 +291,24 @@ a client cannot ask for arbitrary claims.
   `result` is absent (not `null`) until the session is final. `verified` means
   `result.ok` is `true`, `failed` means it is `false`; `claims`, `trustPath` and the issuer
   exist only when `ok`. `trustPath` says how the issuer was recognised: `x509` (a certificate
-  in the trust list) with `issuer: { maToChuc, ten }`, or `did` (CertNet, section 4) with
-  `issuerDid: "did:certnet:…"` and no `issuer`: the DID path has no display name, so a client
-  shows the (shortened) DID and never a name the credential claims for itself. Every claim value is a string (`nam_tot_nghiep` is
+  in the trust list) with `issuer: { maToChuc, ten }` and nothing else (the X.509 result has
+  exactly the members of the example above), or `did` (CertNet, section 4) with
+  `issuerDid: "did:certnet:…"`, `issuerDisplayName` and no `issuer`:
+
+```json
+"trustPath": "did",
+"issuerDid": "did:certnet:testnet:…",
+"issuerDisplayName": "Trường Mẫu CertNet (DEMO)"
+```
+
+  `issuerDisplayName` is the name the recognising body (an accreditor, or CertNet's Root
+  Authority) wrote on CertNet in the trust-registry record that recognised this issuer for this
+  credential type at this verification (ADR-0020 decision 13), passed on as the SDK gives it: a
+  string, or `null` when the record has no name or one the SDK refuses to show (not a string,
+  empty, over 120 characters, or holding a control, direction-changing, zero-width or similar
+  character). It is never taken from the credential or the issuer's metadata. Show it with the
+  full DID, never instead of it (names on CertNet are not unique), with a line saying it was
+  written by the recognising body on CertNet; with `null` show the DID alone. Every claim value is a string (`nam_tot_nghiep` is
   `"2026"`, `ngay_sinh` is `YYYY-MM-DD`). `verifier.name` is the display name
   from the trust list, in Vietnamese.
 - A session that nobody answered turns `expired` after 5 minutes and stays
@@ -315,10 +341,14 @@ a client cannot ask for arbitrary claims.
   Postgres down) stay `temporarily_unavailable`. A trust registry that gives no answer
   is `issuer_trust` / `TRUST_LIST_UNAVAILABLE`. "No usable answer" there is the same list (no
   answer, timeout, oversized, a status other than 200 and 404, a body that is not JSON or not the
-  contract's answer). An issuer the registry does not recognise for the diploma is `issuer_trust` /
-  `ISSUER_NOT_TRUSTED`: absent (404), `rejected`, not listed for this `vct`, or now outside its
-  `validFrom` / `validUntil` (60 s of clock skew is tolerated). Both are final `failed`.
-  Recognition is never cached: a withdrawal counts at the next session.
+  contract's answer, a `recognition` other than the contract's three values). An issuer the
+  registry does not recognise for the diploma is `issuer_trust` / `ISSUER_NOT_TRUSTED`: absent
+  (404), `rejected`, `unrecognized` (contract 0.2.0: the gateway's answer when the type does not
+  match exactly or the time is outside the recognition; a definite "not recognised", not an
+  outage), not listed for this `vct`, or now outside its `validFrom` / `validUntil` (60 s of clock
+  skew is tolerated). Both are final `failed`, and neither is the `503` above. Recognition is never
+  cached: a withdrawal counts at the next session. The verifier asks with `vcType` (the diploma
+  `vct`) and never sends `atTime` or `prove`; it compares the type and the dates itself.
 - The DID document is cached per DID for 60 s (only a successful resolution; a failure is never
   cached). Two visible effects: a key change or a deactivation at the gateway can take up to 60 s
   to show here; and during a CertNet outage a credential whose DID is cached passes
@@ -425,7 +455,10 @@ cannot use up the other's. With DPKI configured there are two (`truong-mau` and
 live offers 2 × 0.7 MB, offers of 30 minutes 2 × 6 MB, and the bookkeeping 14 000 + 2 × 12 500 =
 39 000 places × 0.70 KB + 0.3 MB ≈ 28 MB. The worst case is then 15 + 14 + 1.8 + 1.4 + 12 + 28 + 11
 ≈ **83 MB**, about 65 % of `maxmemory`, still below the 80 % health threshold (102 MB); the
-verification and portal-session kinds are shared by both schools and do not change. Portal sessions are
+verification and portal-session kinds are shared by both schools and do not change, except that a
+DID-path result also carries `issuerDisplayName` (at most 120 characters, so at most about 0.5 KB
+more per result; estimated, not measured): at most 12 000 × 0.5 KB ≈ 6 MB more, ≈ 89 MB in all,
+still below the threshold. Portal sessions are
 not capped on purpose: their memory is already bounded by the CPU spent on hashing, and a cap
 would let a few hundred addresses (the student password is public) refuse every sign-in for 30
 minutes. The global per-minute budget of session creation (`VERIFICATION_SESSIONS_PER_MINUTE`)

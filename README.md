@@ -94,16 +94,19 @@ With neither CERTNET variable set, the differences from the release before DPKI 
 - A credential signed with a `did:` `kid` is still refused, with a different internal code in
   the verifier's log line.
 - Startup refuses any `IDENTRA_DEPLOYMENT` other than `production` or unset (it used to accept any value), even with CertNet off (above).
-- The image contains the registration script (`dist/src/scripts/certnet-register.js`); nothing runs it.
+- The image contains the registration script (`dist/src/scripts/certnet-register.js`) and the
+  five libraries it alone uses to sign CertNet transactions (`@noble/curves`, `@noble/hashes`,
+  `@scure/bip32`, `@scure/bip39`, `@scure/base`, MIT); nothing runs the script, and the server
+  never loads them (`test/certnet-signer.test.ts`, `test/vc-dpki-off.test.ts`).
 
 Unchanged: no new route is reachable (every route of `truong-mau-certnet` is `404`), no outbound
-request is made (the gateway fetch is never built), no database migration, no new dependency,
-and `/v1/health` is as before (no `dpki` member).
+request is made (the gateway fetch is never built), no database migration, no new module
+loaded by the server, and `/v1/health` is as before (no `dpki` member).
 
 | Variable | Value |
 |---|---|
 | `CERTNET_GATEWAY_URL` | The gateway's https origin, optional path prefix (the API is under `<url>/v1`), e.g. `https://gateway.certnet.example`. Trusted configuration: its answers are unsigned. |
-| `CERTNET_NETWORK` | `local`, `testnet` or `mainnet`: only DIDs of this network are accepted. `local` is refused in production (`NODE_ENV` or `IDENTRA_DEPLOYMENT` = `production`, exactly; the `IDENTRA_DEPLOYMENT` rule above applies with or without CertNet): its trust registry is unauthenticated, anyone can write it, so a verifier pointed at one would accept anyone's diplomas. |
+| `CERTNET_NETWORK` | `local`, `testnet` or `mainnet`: only DIDs of this network are accepted. `local` is refused in production (`NODE_ENV` or `IDENTRA_DEPLOYMENT` = `production`, exactly; the `IDENTRA_DEPLOYMENT` rule above applies with or without CertNet): a local network's Root Authority, and so who may write its trust registry, is whoever runs it, so a verifier pointed at one would accept anyone's diplomas. |
 | `CERTNET_GATEWAY_LOCAL_URL` | Development and tests only (refused in production, `NODE_ENV` or `IDENTRA_DEPLOYMENT` = `production`): `http://127.0.0.1:<port>` or `http://localhost:<port>`, where requests for the gateway origin are sent (a localnet gateway on `:8000`, or the fake one). |
 
 Only the DID resolver and the trust-registry client reach the gateway, through a fetch limited to
@@ -114,40 +117,68 @@ only from this server. Only the registration script builds a fetch that may writ
 The issuer's key files are `orgs/truong-mau-certnet/did.key.pem` (PKCS#8 P-256, mode 600) and
 `did.json` (`{ "did", "kid" }`) in `IDENTRA_KEYS_DIR`, written once per environment by the
 registration script (after `npm run build`, with the variables above and `IDENTRA_KEYS_DIR`
-set; with the view above they land in `~/.identra/demo-pki/orgs/`, outside git):
+set; with the view above they land in `~/.identra/demo-pki/orgs/`, outside git). The script
+follows CertNet's contract 0.2.0 (`docs/certnet/spec-2026-12-03/` in the umbrella repository,
+ADR-0020 decision 14): the gateway holds no key, every write is a Prepare that answers an unsigned
+Cosmos transaction, which the script signs (secp256k1, `SIGN_MODE_DIRECT`) and sends to
+`POST /v1/tx/broadcast`, then reads the result back.
 
 ```bash
 npm run certnet:register                # both steps below, in order
-npm run certnet:register -- did         # the issuer: generate the key if missing (never replaced,
-                                        # never printed), POST /v1/dids, check the answer holds that
-                                        # key in assertionMethod, write did.json
-npm run certnet:register -- recognise   # the accrediting body: POST /v1/trust-registry/issuers
-                                        # (diploma vct, scope education); "already there" is fine
-                                        # only if the record read back recognises the issuer for diplomas
+npm run certnet:register -- did         # the issuer: generate did.key.pem and certnet-account.key
+                                        # if missing (never replaced, never printed); choose the DID
+                                        # from the key; Prepare POST /v1/dids, sign, broadcast, read
+                                        # GET /v1/dids/<did> back; write did.json once it holds that
+                                        # key in assertionMethod and our account as controller
+npm run certnet:register -- recognise   # the accrediting body (test deployments only): Prepare
+                                        # POST /v1/trust-registry/issuers signed with
+                                        # CERTNET_ACCREDITOR_KEY_FILE, broadcast, read back; an existing
+                                        # record is fine only if it recognises the issuer for diplomas
+npm run certnet:register -- help        # this, and the limits below
 ```
 
 The two steps are separate roles in real life (an issuer registers its DID; an accrediting body
-records the recognition); the demo runs both. Running it again changes nothing.
-`CERTNET_WRITE_TOKEN`, when set, is sent as a bearer token (CertNet's write authentication is
-still to be defined), over https or plain http to loopback only. Every local check runs before
-anything is sent: the organisation directory is no link and not writable by group or others, no
-X.509 issuing files (`vc`, `vc-product`, `status` keys or chains) sit beside the DID files, an
-existing `did.key.pem` is a regular PKCS#8 P-256 file with mode 600 (created with `wx`, so an
-existing key is never replaced), and `did.json` is a regular file. Exit codes: `0` done, `1` refused (configuration or local files), `2` the
-gateway did not answer or answered something else than success (also when the recognition
-cannot be read back), `3` the returned DID document does not hold our key (nothing written), `4`
-the trust registry's record does not recognise the issuer for diplomas (`rejected`, or `vcTypes`
-without the diploma type, or outside its dates: an earlier record behind "already there"; the
-accrediting body must correct it, the script never repairs it).
+records the recognition); the demo runs both. Running it again changes nothing and sends no
+write. Signing keys (secp256k1, separate from the DID's P-256 key, outside git, mode 600, never
+printed: the script prints only `certnet1…` addresses):
 
-Known limitation: if `POST /v1/dids` created the DID but its answer was lost or unusable
-(timeout, over 64 KB, not `201`, not JSON: exit `2`), `did.json` is not written, and the contract
-has no way to find a DID by its key, so a rerun creates a second DID for the same key. The first
-stays on CertNet, never in the trust registry, unused. Recovery: if the DID is known (the gateway's
-operator can find it by the request's time and the public key), write `did.json` by hand as
-`{"did": "<did>", "kid": "<did>#key-1"}` and run `-- did` (it sends nothing and checks the files
-as the server will); otherwise rerun, and ask the gateway's operator to deactivate the orphan
-(`POST /v1/dids/<did>/deactivate`).
+| File | Role |
+|---|---|
+| `orgs/truong-mau-certnet/certnet-account.key` | The issuer's CertNet account: it creates the DID and becomes its controller (losing it means losing the power to change or deactivate the DID). Created by `-- did` as a new 24-word BIP-39 mnemonic when absent. To use an existing account (one with funds for the fee on a real network, or the funded test wallet of CertNet's localnet, `2-test-vectors.md` section 4), put its mnemonic there, mode 600, before the first run. |
+| `CERTNET_ACCREDITOR_KEY_FILE` (absolute path) | The accrediting body's (or Root Authority's) account, which `recognise` signs with when the record is to be written. Never created by the script; refused unless mode 600. |
+
+Both hold a BIP-39 English mnemonic (path `m/44'/118'/0'/0/0`) or 64 hex digits of a raw key.
+`recognise` is refused in production (`NODE_ENV` or `IDENTRA_DEPLOYMENT` = `production`) and on
+`mainnet`: recording recognition is the accrediting body's act, not the issuer's.
+
+The DID is `did:certnet:<network>:<first 16 bytes of the key's RFC 7638 thumbprint, hex>`, chosen
+by the script (the broadcast answer names no DID). So a rerun after a lost answer finds the DID it
+created (`GET /v1/dids/<did>`), checks that it holds our key and is controlled by our account, and
+writes `did.json` without sending anything; a DID of that name controlled by another account is
+refused (exit `3`). The contract does not say whether a `sync` broadcast waits for the block, so
+the script reads the result back for up to 8 s.
+
+**Known gap of contract 0.2.0:** it says only that `messages` is "an array of objects", and
+CertNet's protobuf message definitions are not in its package. The script signs only messages in
+protobuf-`Any` JSON form `{ "typeUrl": "…", "value": "<base64>" }`, taking `value` as opaque
+bytes; any other form stops it with a message saying CertNet's message definitions are needed,
+before anything is signed. It cannot read what such a message says: the read-back is what checks
+the outcome.
+
+Every local check runs before anything is sent: the organisation directory is no link and not
+writable by group or others, no X.509 issuing files (`vc`, `vc-product`, `status` keys or chains)
+sit beside the DID files, existing key files are regular files with mode 600 holding a usable key
+(`did.key.pem` a PKCS#8 P-256 key; created with `wx`, so an existing key is never replaced),
+`did.json` is a regular file, and the directory is writable when a file is to be written there.
+Exit codes: `0` done, `1` refused (configuration or local files), `2` the gateway did not answer,
+refused (`403`: this account is not allowed; `409`: the account's sequence moved or it already
+exists, run again; `429`, `503`: try later), answered something else than the contract's success,
+gave a transaction the script does not sign, the chain did not accept it (`code` ≠ 0), or what
+was written is not readable back in time; `3` the DID document on CertNet does not hold our key or
+is controlled by another account (nothing written locally); `4` the trust registry's record does
+not recognise the issuer for diplomas (`rejected`, `unrecognized`, or outside its dates: an
+earlier record behind "already there"; the accrediting body must correct it, the script never
+repairs it).
 
 Then `npm run demo:provision`, with `DEMO_PORTAL_REGISTRAR_PASSWORD_CERTNET` set as well (the
 second school's registrar password: private, at least 20 characters, different from the public
