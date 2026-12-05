@@ -224,7 +224,7 @@ export interface StatusMonitor {
   check(): Promise<'up' | 'down'>;
 }
 
-interface StatusProblems {
+export interface StatusProblems {
   report(issuer: string, reason: string): void;
   recent(nowMs: number): boolean;
 }
@@ -260,8 +260,9 @@ export class StatusListUnavailableError extends Error {}
  * goes on in the background and refreshes the held token. When token() fails (Postgres down,
  * a signing failure) the held token is served too; a signing failure is reported (health `down`).
  */
-function withBoundedTokens(service: StatusListService, pki: Pki, problems: StatusProblems): StatusListService {
-  const held = new Map<string, string>();
+export function withBoundedTokens(service: StatusListService, pki: Pki, problems: StatusProblems): StatusListService {
+  // The last token served per list, with its exp: served again only while inside it.
+  const held = new Map<string, { token: string; exp: number }>();
 
   return {
     ...service,
@@ -272,7 +273,7 @@ function withBoundedTokens(service: StatusListService, pki: Pki, problems: Statu
 
       const key = `${issuer}/${n}`;
       const fresh = service.token(issuer, n).then((token) => {
-        if (token !== null) held.set(key, token);
+        if (token !== null) held.set(key, { token, exp: service.current(issuer, n)?.exp ?? 0 });
 
         return token;
       });
@@ -297,7 +298,8 @@ function withBoundedTokens(service: StatusListService, pki: Pki, problems: Statu
 
       const previous = held.get(key);
 
-      if (previous !== undefined) return previous;
+      // Never a token past its exp (a verifier would reject it anyway): fail like having none.
+      if (previous !== undefined && previous.exp > pki.clock.now().getTime() / 1000) return previous.token;
       if (failure !== undefined && isDependencyDown(failure)) throw failure;
 
       throw new StatusListUnavailableError('status list cannot be served now');
@@ -345,9 +347,17 @@ export const vcProviders: Provider[] = [
         const lists = await prisma.vcStatusList.findMany({ select: { issuerName: true, listNumber: true } });
 
         for (const { issuerName, listNumber } of lists) {
+          // Not signed yet by this process is fine.
+          if (!statusLists.current(issuerName, listNumber)) continue;
+
+          // Lists are signed on demand: one nobody fetched for 22 h holds a token close to its exp
+          // while the next fetch gets a fresh one (the `down` of 05/12). So, like the trust list
+          // monitor, ask for the token first; a failure to re-sign shows in the check below.
+          await statusLists.token(issuerName, listNumber).catch(() => undefined);
+
           const held = statusLists.current(issuerName, listNumber);
 
-          // Not signed yet by this process is fine; a held token must live 2 h more by a valid signer
+          // The held token must live 2 h more by a valid signer
           // (a DID issuer's key has no validity period: signerNotAfter null).
           if (held && (held.exp <= nowS + 2 * 3600 || (held.signerNotAfter !== null && held.signerNotAfter <= nowS))) return 'down';
         }
