@@ -81,6 +81,10 @@ services:
       # DPKI (ADR-0020): both set turns on the DID issuer truong-mau-certnet; both unset, off.
       CERTNET_GATEWAY_URL:
       CERTNET_NETWORK:
+      # Status lists on CertNet (ADR-0020 addendum 2026-12-12; deploy/README.md): `on` + the chain id; unset, off.
+      CERTNET_STATUS_LISTS:
+      CERTNET_CHAIN_ID:
+      CERTNET_STATUS_POLL_MS:
     ports:
       # nginx on the host proxies api-identra.awncorp.vn here; never bind 0.0.0.0.
       - "127.0.0.1:4000:4000"
