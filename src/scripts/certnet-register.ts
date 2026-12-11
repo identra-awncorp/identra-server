@@ -245,7 +245,17 @@ function refusal(step: string, status: number, json: unknown, account: string, w
  * Prepare (POST `path` with our signerAddress), sign if it is exactly one `message` holding `contains`
  * on CERTNET_CHAIN_ID within the fee caps, broadcast; returns once the chain answered code 0.
  */
-async function writeTx(ctx: Context, account: CertNetAccount, path: string, body: Record<string, unknown>, what: string, message: string, contains: string[], did?: string): Promise<void> {
+async function writeTx(
+  ctx: Context,
+  account: CertNetAccount,
+  path: string,
+  body: Record<string, unknown>,
+  what: string,
+  message: string,
+  contains: string[],
+  did?: string,
+  exactJson?: Record<string, string | number>
+): Promise<void> {
   if (!ctx.chainId) throw new Stop('set CERTNET_CHAIN_ID (the chain id of the CertNet network) before anything is signed; nothing was sent', 1);
 
   const prepared = await request(ctx, 'POST', path, { signerAddress: account.address, ...body });
@@ -255,7 +265,7 @@ async function writeTx(ctx: Context, account: CertNetAccount, path: string, body
   let txBytes: string;
 
   try {
-    txBytes = account.signTx(prepared.json, { chainId: ctx.chainId, message, contains, ...(did === undefined ? {} : { did }) });
+    txBytes = account.signTx(prepared.json, { chainId: ctx.chainId, message, contains, ...(did === undefined ? {} : { did }), ...(exactJson ? { exactJson } : {}) });
   } catch (error) {
     if (error instanceof UnsignedTxRefused) throw new Stop(`POST ${path}: the gateway's transaction is not signed: ${error.message}; nothing was sent`, 2);
     throw error;
@@ -522,7 +532,11 @@ async function statusList(ctx: Context, org: string, n: number): Promise<void> {
 
   if (existing.status !== 404) throw new Stop(`GET ${path}: answered HTTP ${existing.status}${codeOf(existing.json) ? ` ${codeOf(existing.json)}` : ''}; nothing sent`, 2);
 
-  await writeTx(ctx, account, '/v1/credential-statuses', { statusListId: id, maxIndex: STATUS_LIST_ENTRIES }, 'create status lists', 'MsgCreateStatusList', [account.address, id]);
+  await writeTx(ctx, account, '/v1/credential-statuses', { statusListId: id, maxIndex: STATUS_LIST_ENTRIES }, 'create status lists', 'MsgCreateStatusList', [account.address, id], undefined, {
+    signer: account.address,
+    statusListId: id,
+    maxIndex: STATUS_LIST_ENTRIES
+  });
   owned(await readBack(ctx, path));
   console.log(`certnet:register: ${org}: created ${id} (maxIndex ${STATUS_LIST_ENTRIES}), owned by ${account.address}`);
 }

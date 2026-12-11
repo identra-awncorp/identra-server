@@ -24,6 +24,7 @@ import { readAccount } from '../src/scripts/certnet-signer';
 import { enqueueSetStatus, ensureCreateListJob } from '../src/vc/certnet-status-queue';
 import { ProductEventsService } from '../src/vc/products';
 import { STATUS_CHANGE_HOOKS, StatusChangeHooks, VcCredentialsService } from '../src/vc/vc-credentials.service';
+import { STATUS_LIST_SERVICE } from '../src/vc/vc.providers';
 import { CLOCK, PKI, Pki, vcProviders } from '../src/vc/vc.providers';
 import { VERIFIER_CLOCK } from '../src/vc/verifiers';
 import { CHAIN_ID, GATEWAY, NETWORK, startStubGateway, StubGateway } from './certnet-stub';
@@ -74,6 +75,11 @@ async function until<T>(what: string, f: () => Promise<T>, ms = 10_000): Promise
 }
 
 const jobsOf = (where: object) => prisma.certNetStatusJob.findMany({ where, orderBy: { id: 'asc' } });
+/** A ledger row on CertNet holding entry (issuer, n, idx): what a set_status job syncs to. */
+const ledgerRow = (issuerName: string, n: number, idx: number, status: 'valid' | 'suspended' | 'revoked') =>
+  prisma.vcIssuedCredential.create({
+    data: { id: randomBytes(16).toString('base64url'), issuerName, vct: 'test', subjectRef: 'test', statusListNumber: n, statusIndex: idx, cnfThumbprint: 'test', status, statusSource: 'certnet' }
+  });
 
 function runScript(script: string, env: Record<string, string>, args: string[] = []): Promise<{ code: number | null; out: string }> {
   const child = spawn(process.execPath, [join(__dirname, '../src/scripts', script), ...args], { env: { ...process.env, ...env } });
@@ -365,6 +371,7 @@ describe('CertNet status lists: a diploma of the DID school', () => {
 describe('CertNet status lists: the worker', () => {
   it('an entry CertNet already shows as wanted is confirmed without any write (a repeat after a lost answer)', async () => {
     stub.statusLists.get(LIST)!.entries.set(901, 'revoked');
+    await ledgerRow(SCHOOL, 1, 901, 'revoked');
     const seen = stub.requests.length;
 
     await enqueueSetStatus(prisma, SCHOOL, 1, 901, 'revoked');
@@ -375,9 +382,9 @@ describe('CertNet status lists: the worker', () => {
   it('a set_status waits for its list: nothing is sent for it until the create_list is confirmed, then both are written in order', async () => {
     const org = 'phan-phoi-certnet';
 
-    await ensureCreateListJob(prisma, org, 3);
-    // The create_list is not due yet: the set_status of that list must not run either.
-    await prisma.certNetStatusJob.updateMany({ where: { issuerName: org, listNumber: 3, kind: 'create_list' }, data: { nextAttemptAt: new Date(Date.now() + 3_600_000) } });
+    // The create_list is not due yet (inserted so, before the worker can see it): the set_status of that list must not run either.
+    await prisma.certNetStatusJob.create({ data: { kind: 'create_list', issuerName: org, listNumber: 3, statusListId: `identra-${org}-3`, nextAttemptAt: new Date(Date.now() + 3_600_000) } });
+    await ledgerRow(org, 3, 5, 'suspended');
     await enqueueSetStatus(prisma, org, 3, 5, 'suspended');
     await sleep(500);
 
@@ -389,6 +396,124 @@ describe('CertNet status lists: the worker', () => {
     await prisma.certNetStatusJob.updateMany({ where: { id: create!.id }, data: { nextAttemptAt: new Date() } });
     await until('both confirmed', async () => (await jobsOf({ issuerName: org, listNumber: 3 })).every((j) => j.state === 'confirmed'));
     assert.deepEqual([stub.statusLists.get(`identra-${org}-3`)!.owner, stub.statusLists.get(`identra-${org}-3`)!.entries.get(5)], [addressOf(org), 'suspended']);
+  });
+
+  it('a set_status job syncs its entry to the ledger NOW: an older job retried after a newer one never writes a stale status, and is closed as superseded (H2)', async () => {
+    const holder = didWallet();
+    const issued = await issue(holder.wallet, 'cn-sv003');
+    const registrar = await schoolLogin('cn-phongdaotao');
+    const row = await prisma.vcIssuedCredential.findUniqueOrThrow({ where: { id: issued.serverId } });
+    const where = { issuerName: SCHOOL, kind: 'set_status' as const, listNumber: row.statusListNumber, idx: row.statusIndex };
+    const set = async (status: string) => {
+      const r = await call('POST', `/v1/issuers/${SCHOOL}/credentials/${issued.serverId}/status`, { token: registrar, body: { status } });
+
+      assert.equal(r.status, 200, JSON.stringify(r.body));
+
+      return r.body;
+    };
+    const onCertNet = () => stub.statusLists.get(LIST)!.entries.get(row.statusIndex) ?? 'valid';
+
+    // 1. suspended, written.
+    await set('suspended');
+    await until('suspended on CertNet', async () => (await jobsOf(where)).at(-1)?.state === 'confirmed');
+    assert.equal(onCertNet(), 'suspended');
+
+    // 2. valid again while CertNet refuses writes: pending, backed off.
+    stub.broadcastError = [503, 'CHAIN_UNAVAILABLE'];
+    await set('valid');
+    const unsuspend = await until('a failed attempt of the unsuspension', async () => {
+      const job = (await jobsOf(where)).at(-1);
+
+      return job && job.attempts >= 1 ? job : null;
+    });
+
+    stub.broadcastError = undefined;
+    // Out of the way for now (backoff); 3. suspended again, while the unsuspension still waits.
+    await prisma.certNetStatusJob.update({ where: { id: unsuspend.id }, data: { nextAttemptAt: new Date(Date.now() + 3_600_000) } });
+    const seen = stub.requests.length;
+    const again = await set('suspended');
+
+    assert.equal(again.certnet, 'pending');
+    await until('the newest job confirmed', async () => (await jobsOf(where)).at(-1)?.state === 'confirmed');
+
+    // CertNet already said suspended: no write; the older unsuspension is closed, not left to run.
+    assert.deepEqual(writesSince(seen), []);
+    const closed = await prisma.certNetStatusJob.findUniqueOrThrow({ where: { id: unsuspend.id } });
+
+    assert.deepEqual([closed.state, closed.lastError], ['confirmed', `superseded by job ${(await jobsOf(where)).at(-1)!.id}`]);
+
+    // The README's manual retry of that old job: it syncs to the ledger (suspended), never writes its old target.
+    await prisma.certNetStatusJob.update({ where: { id: unsuspend.id }, data: { state: 'pending', nextAttemptAt: new Date() } });
+    await until('the retried job confirmed', async () => (await prisma.certNetStatusJob.findUniqueOrThrow({ where: { id: unsuspend.id } })).state === 'confirmed');
+    assert.deepEqual(writesSince(seen), []);
+    assert.equal(onCertNet(), 'suspended');
+    assert.equal((await prisma.vcIssuedCredential.findUniqueOrThrow({ where: { id: issued.serverId } })).status, 'suspended');
+    assert.equal((await call('GET', '/v1/demo/school/credentials', { token: registrar })).body.items.find((i: { id: string }) => i.id === issued.serverId).certnet, 'confirmed');
+  });
+
+  it('with CERTNET_STATUS_LISTS off, a change of a credential whose status lives on CertNet answers 503 and changes nothing (H3)', async () => {
+    const pki = app.get<Pki>(PKI);
+    const off = new VcCredentialsService(prisma, app.get(STATUS_LIST_SERVICE), { ...pki, certnetStatusLists: false });
+    const row = await prisma.vcIssuedCredential.findFirstOrThrow({ where: { issuerName: SCHOOL, statusSource: 'certnet', status: { not: 'revoked' }, subjectRef: { not: 'test' } } });
+    const jobs = (await jobsOf({})).length;
+
+    await assert.rejects(off.changeStatus(SCHOOL, row.id, 'revoked'), (e: { getStatus?: () => number; message: string }) =>
+      e.getStatus?.() === 503 && /Status writes to CertNet are off on this server \(CERTNET_STATUS_LISTS\)/.test(JSON.stringify((e as unknown as { getResponse(): unknown }).getResponse())));
+    assert.equal((await prisma.vcIssuedCredential.findUniqueOrThrow({ where: { id: row.id } })).status, row.status);
+    assert.equal((await jobsOf({})).length, jobs);
+  });
+
+  it('a CertNet index is handed out only from a list confirmed on CertNet: a failed (squatted) list answers 503; a list the queue creates in time is used (M1)', async () => {
+    const credentials = app.get(VcCredentialsService);
+    const org = 'nha-san-xuat-certnet';
+    const id = `identra-${org}-1`;
+    const create = { kind: 'create_list' as const, issuerName: org, listNumber: 1 };
+
+    await prisma.certNetStatusJob.updateMany({ where: create, data: { state: 'failed', lastError: 'owned by another account (test)' } });
+    try {
+      await assert.rejects(credentials.allocateStatus(org, 300), (e: { getStatus?: () => number }) => e.getStatus?.() === 503);
+
+      // The list not on CertNet yet, its creation queued: allocation waits for the queue.
+      const held = stub.statusLists.get(id)!;
+
+      stub.statusLists.delete(id);
+      await prisma.certNetStatusJob.updateMany({ where: create, data: { state: 'pending', nextAttemptAt: new Date(), lastError: null } });
+      const got = await credentials.allocateStatus(org);
+
+      assert.ok('statusListId' in got && got.statusListId === id);
+      assert.equal((await prisma.certNetStatusJob.findFirstOrThrow({ where: create })).state, 'confirmed');
+      // Created again by the queue for the same account; the entries written before are put back.
+      assert.equal(stub.statusLists.get(id)!.owner, addressOf(org));
+      for (const [k, v] of held.entries) stub.statusLists.get(id)!.entries.set(k, v);
+    } finally {
+      await prisma.certNetStatusJob.updateMany({ where: { ...create, state: 'failed' }, data: { state: 'confirmed', lastError: null } });
+    }
+  });
+
+  it('set_status jobs of an unconfirmed list (more than a pass takes) never hold the queue against other jobs (M2)', async () => {
+    const blocked = Array.from({ length: 150 }, (_, i) => ({ kind: 'set_status' as const, issuerName: 'kiem-dinh-certnet', listNumber: 77, statusListId: 'identra-kiem-dinh-certnet-77', idx: i, status: 'revoked' }));
+
+    await prisma.certNetStatusJob.createMany({ data: blocked });
+    try {
+      await ensureCreateListJob(prisma, 'phan-phoi-certnet', 5);
+      await until('a later job done', async () => (await jobsOf({ kind: 'create_list', issuerName: 'phan-phoi-certnet', listNumber: 5 }))[0]?.state === 'confirmed', 5000);
+      assert.ok((await jobsOf({ listNumber: 77 })).every((j) => j.state === 'pending' && j.attempts === 0));
+    } finally {
+      await prisma.certNetStatusJob.deleteMany({ where: { listNumber: 77 } });
+    }
+  });
+
+  it('health counts a failed job only while it is the latest of its entry (M4)', async () => {
+    const entry = { kind: 'set_status' as const, issuerName: SCHOOL, listNumber: 1, statusListId: LIST, idx: 903, status: 'revoked', nextAttemptAt: new Date(Date.now() + 3_600_000) };
+    await prisma.certNetStatusJob.create({ data: { ...entry, state: 'failed', lastError: 'test' } });
+
+    try {
+      assert.deepEqual((await health()).certnetStatus, { status: 'down' });
+      await prisma.certNetStatusJob.create({ data: { ...entry, state: 'confirmed' } });
+      assert.deepEqual((await health()).certnetStatus, { status: 'up' });
+    } finally {
+      await prisma.certNetStatusJob.deleteMany({ where: { issuerName: SCHOOL, idx: 903 } });
+    }
   });
 
   it('a transaction the signer refuses (another chain id) fails for good, nothing is broadcast, and health says certnetStatus down', async () => {

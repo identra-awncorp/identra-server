@@ -267,31 +267,60 @@ Variables:
 | `CERTNET_CHAIN_ID` | the chain id of `CERTNET_NETWORK` (the only one signed for; also what `certnet:register` signs for) |
 | `CERTNET_STATUS_POLL_MS` | optional, default `2000` (100 to 60000): how often the queue looks for due writes |
 
-How it works: every write is a job in Postgres (`CertNetStatusJob`). A revocation (or suspension)
-inserts its job in the SAME transaction as the row and the server's list, so it is never lost when
-CertNet is down. One worker in the api does the jobs one at a time; each first reads the list on
-CertNet and stops when it already says so. No answer, `5xx` or `429`: retried with backoff up to
-60 s. A transaction the signer refuses, a list owned by another account, or another `4xx`: the job
-is `failed` for good (`lastError` holds a short reason, never a key or transaction bytes). The new
-list of an issuer is created by the queue before it is needed; the operator can also create one with
+How it works: every write is a job in Postgres (`CertNetStatusJob`). A status change (revocation,
+suspension, back to valid) inserts a `set_status` job in the SAME transaction as the row and the
+server's list, so it is never lost when CertNet is down. A `set_status` job means "make entry
+(issuer, list, idx) on CertNet say what the ledger row says NOW": its target is read from the
+credential or product event at each attempt, not taken from the job (its `status` column is only
+what was asked then). So a job retried late never writes a stale status, and once an entry is in
+sync every older pending or failed job of it is closed as `confirmed` with `lastError`
+`superseded by job <id>`. One worker in the api does the jobs one at a time, in id order; a
+`set_status` job waits (is not even picked up) until its list's `create_list` is confirmed. Each
+attempt first reads the list on CertNet and stops when it already says so. No answer, `5xx`, `429`
+or a chain answer with a non-zero `code` (`lastError` says the code): retried with backoff up to
+60 s. A transaction the signer refuses, a list owned by another account, an entry revoked on
+CertNet when the ledger says otherwise, or another `4xx` at Prepare: the job is `failed` for good
+(`lastError` holds a short reason, never a key or transaction bytes).
+
+New credentials and events get an index only from a list confirmed on CertNet: the queue creates
+the issuer's current list at start-up, and at a rollover to list n+1 an issuance waits up to 5 s for
+the queue to create it, else answers `503` (issuance temporarily unavailable; the reserved index
+stays unused). The operator can also create a list ahead with
 `node dist/src/scripts/certnet-register.js status-list <org> [n]` (default n 1; signed by the org's
 account key, read back owned by it).
 
-Known gap before turning it on against the real testnet: the gateway's `@type` message form of
+**A list id taken by another account** (someone created `identra-<org>-<n>` on CertNet first): the
+`create_list` job fails for good (`owned by another account`), health goes `down`, and that issuer's
+new credentials answer `503` until an operator acts. This is a denial of service, not a forgery: no
+credential ever points at that list, and a verifier only accepts a list owned by the issuer DID's
+controller account. Operator action: decide a way out with the team (e.g. move the issuer past that
+list number in the ledger); nothing repairs it automatically.
+
+With `CERTNET_STATUS_LISTS` turned off again after it was on, a status change of a credential or
+event whose status lives on CertNet answers `503` ("Status writes to CertNet are off on this
+server") and changes nothing: nothing would write it to CertNet, and verifiers read CertNet.
+Credentials on this server's lists are unaffected.
+
+Known gaps before turning it on against the real testnet: the gateway's `@type` message form of
 `MsgCreateStatusList` and `MsgUpdateStatusEntry` is refused by the signer until their protobuf field
-numbers are read with `certnetd tx encode` on the VPS (the signer says so in `lastError`); only the
-protobuf-Any form is signed.
+numbers are read with `certnetd tx encode` on the VPS (the signer says so in `lastError`). Their
+protobuf-Any form is signed only when its `value` is exactly the intended JSON (the e2e fake's
+encoding), never as opaque bytes. And the gateway chooses the transaction's `sequence`: a write
+signed here could be held back and broadcast later by a dishonest gateway (the queue's read-first
+and ledger sync limit the damage but cannot prevent such a replay).
 
 The portal and the product listing (`GET /v1/demo/school/credentials`, `GET /v1/issuers/:name/credentials`)
-and `POST …/status` give `certnet: pending | confirmed | failed | null` for such rows (null: nothing
-written yet). Say "Đã ghi thu hồi, đang chờ CertNet xác nhận" for pending (a verifier may still read
-"valid" on CertNet meanwhile), "Đã thu hồi (CertNet đã xác nhận)" for confirmed, "Chưa ghi được lên
-CertNet" for failed.
+and `POST …/status` give `certnet: pending | confirmed | failed | null` for such rows (the state of
+the entry's latest job; null: nothing written yet). Say "Đã ghi thu hồi, đang chờ CertNet xác nhận"
+for pending (a verifier may still read "valid" on CertNet meanwhile), "Đã thu hồi (CertNet đã xác
+nhận)" for confirmed, "Chưa ghi được lên CertNet" for failed.
 
-`/v1/health` gains `certnetStatus: { status }` (only when on): `down` when any job failed, or one
-has been pending for more than 10 minutes. Find them with
-`$C exec db psql -U identra -d identra -c 'SELECT id, kind, "statusListId", idx, status, state, attempts, "lastError" FROM "CertNetStatusJob" WHERE state <> '"'"'confirmed'"'"' ORDER BY id'`;
-after fixing the cause, `UPDATE "CertNetStatusJob" SET state = 'pending', "nextAttemptAt" = now() WHERE id = …` retries one.
+`/v1/health` gains `certnetStatus: { status }` (only when on): `down` when a failed job is still the
+latest of its entry or list, or a job has been pending for more than 10 minutes. Find them with
+`$C exec db psql -U identra -d identra -c 'SELECT id, kind, "statusListId", idx, status, state, attempts, "lastError" FROM "CertNetStatusJob" WHERE state <> '"'"'confirmed'"'"' ORDER BY id'`.
+After fixing the cause, `UPDATE "CertNetStatusJob" SET state = 'pending', "nextAttemptAt" = now() WHERE id = …`
+retries one: a `set_status` job then syncs its entry to what the ledger says now (never its old
+`status`), so retrying an old job is safe.
 
 The key directory must not contain CA keys: the server refuses to start when it finds a `ca/`
 directory or a `ca.key.pem` anywhere under it (ADR-0015 §2, ADR-0016 §6).

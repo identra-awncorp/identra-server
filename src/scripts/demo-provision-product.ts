@@ -27,7 +27,6 @@ import { appendProductEvent } from '@identra/sdk-server';
 
 import { AppModule } from '../app.module';
 import { PrismaService } from '../infrastructure/prisma/prisma.service';
-import { CertNetStatusQueue } from '../vc/certnet-status-queue';
 import { ProductEventsService } from '../vc/products';
 import { VcCredentialsService } from '../vc/vc-credentials.service';
 import { PKI, Pki } from '../vc/vc.providers';
@@ -125,7 +124,6 @@ async function main(): Promise<void> {
     const products = app.get(ProductEventsService);
     const pki = app.get<Pki>(PKI);
     const credentials = app.get(VcCredentialsService);
-    const queue = app.get(CertNetStatusQueue);
 
     /** Stores the first `count` stages of `serial` that are not stored yet, signed by `orgOf(stage)`. */
     const provision = async (serial: string, count: number, orgOf: (stage: CongDoan) => string) => {
@@ -145,9 +143,8 @@ async function main(): Promise<void> {
 
         if (!signer || !iss) throw new Error(`${org} cannot sign`);
 
-        const { n, ...status } = await credentials.allocateStatus(org);
-
-        if ('statusListId' in status) await queue.waitForList(org, n);
+        // On CertNet: handed out only once its list is confirmed there (the queue runs in this process too).
+        const { n: _n, ...status } = await credentials.allocateStatus(org, 60_000);
 
         const compact = await appendProductEvent({
           gtin: DEMO_GTIN,

@@ -3,11 +3,11 @@ import { randomBytes } from 'node:crypto';
 import { Inject, Injectable, Optional } from '@nestjs/common';
 import { Prisma, VcCredentialStatus } from '@prisma/client';
 
-import { apiError, unavailable } from '../common/http-errors';
+import { apiError, oauthError, unavailable } from '../common/http-errors';
 import { PrismaService } from '../infrastructure/prisma/prisma.service';
 import { StatusRevokedError, type StatusListService } from '@identra/sdk-server';
 import type { StatusReference } from '@identra/sdk-core';
-import { CERTNET_LIST_ENTRIES, ensureCreateListJob, enqueueSetStatus, latestCertNetStates, listNumberOf, statusListIdOf, type CertNetState } from './certnet-status-queue';
+import { CERTNET_LIST_ENTRIES, ensureCreateListJob, enqueueSetStatus, latestCertNetStates, listNumberOf, statusListIdOf, waitForListConfirmed, type CertNetState } from './certnet-status-queue';
 import { createPrismaStatusListStorage } from './status-storage';
 import { PKI, Pki, STATUS_LIST_SERVICE } from './vc.providers';
 
@@ -15,6 +15,8 @@ const STATUS_CHANGE_ATTEMPTS = 3;
 const LOCK_TIMEOUT_MS = 2000;
 const TX_MAX_WAIT_MS = 2000;
 const TX_TIMEOUT_MS = 8000;
+/** How long a new credential waits for its CertNet status list to be confirmed (a rollover). */
+const LIST_WAIT_MS = 5000;
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
 /** Test seam: runs inside the status-change transaction, after the locks are taken. */
@@ -70,10 +72,13 @@ export class VcCredentialsService {
 
   /**
    * A fresh status entry for a new credential of `issuerName`. On CertNet: an index below
-   * CERTNET_LIST_ENTRIES of this server's list n (its ledger), named `identra-<issuer>-<n>`, whose
-   * creation on CertNet is queued (idempotent). Otherwise this server's list, as before.
+   * CERTNET_LIST_ENTRIES of this server's list n (its ledger), named `identra-<issuer>-<n>`, handed out
+   * only once that list is confirmed on CertNet (its creation is queued, idempotently; at a rollover
+   * this waits up to `waitMs` for the queue, else 503 and the reserved index stays unused). So no
+   * credential ever points at a list that is not, or might never be, this issuer's on CertNet.
+   * Otherwise this server's list, as before.
    */
-  async allocateStatus(issuerName: string): Promise<StatusReference & { n: number }> {
+  async allocateStatus(issuerName: string, waitMs = LIST_WAIT_MS): Promise<StatusReference & { n: number }> {
     if (!this.onCertNet(issuerName)) {
       const { uri, n, idx } = await this.statusLists.allocate(issuerName);
 
@@ -83,6 +88,13 @@ export class VcCredentialsService {
     const { n, idx } = await this.statusLists.allocate(issuerName, { entries: CERTNET_LIST_ENTRIES });
 
     await ensureCreateListJob(this.prisma, issuerName, n);
+
+    try {
+      await waitForListConfirmed(this.prisma, issuerName, n, waitMs);
+    } catch {
+      // An OAuth-shaped 503 on the protocol route (ProtocolErrorFilter), UNAVAILABLE elsewhere.
+      throw oauthError(503, 'temporarily_unavailable', `issuance is temporarily unavailable: the status list ${statusListIdOf(issuerName, n)} is not on CertNet yet`);
+    }
 
     return { statusListId: statusListIdOf(issuerName, n), n, idx };
   }
@@ -221,6 +233,11 @@ export class VcCredentialsService {
         );
 
         if (!row) throw apiError(404, 'NOT_FOUND', 'No such credential for this issuer.');
+        // Its status lives on CertNet, and nothing writes there with CERTNET_STATUS_LISTS off: refuse,
+        // never record a change CertNet would not get (verifiers read CertNet).
+        if (row.statusSource === 'certnet' && !this.pki.certnetStatusLists) {
+          throw unavailable('Status writes to CertNet are off on this server (CERTNET_STATUS_LISTS); this credential\'s status lives on CertNet and cannot be changed now.');
+        }
 
         await tx.$queryRaw`
           SELECT 1 FROM "VcStatusList"

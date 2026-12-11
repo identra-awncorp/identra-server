@@ -1,8 +1,12 @@
 // The status lists of the hosted DID issuers on CertNet (x/credstatus, ADR-0020 addendum 2026-12-12,
 // tmp/certnet-full/DESIGN.md A6–A8), only when CERTNET_STATUS_LISTS is on. A durable queue in Postgres
 // (CertNetStatusJob) worked through by ONE in-process worker (ADR-0016: one process), one job at a
-// time in id order. Every attempt reads the list on CertNet first and stops when it already says what
-// the job wants (safe to repeat after a broadcast whose answer was lost); otherwise Prepare → sign
+// time in id order. A set_status job means "make entry (issuer, list, idx) on CertNet say what the
+// ledger row (VcIssuedCredential / ProductEvent) says NOW": its target is read at each attempt, never
+// taken from the job, so a job retried after a newer one can never write a stale status; once an entry
+// is in sync, every older pending or failed job of it is closed as superseded. Every attempt reads the
+// list on CertNet first and stops when it already says that (safe to repeat after a broadcast whose
+// answer was lost); otherwise Prepare → sign
 // (certnet-signer.ts, the organisation's account key) → POST /v1/tx/broadcast → read back. No answer,
 // 5xx, 429 or a timeout: tried again later (backoff up to 60 s). A transaction the signer refuses, a
 // list owned by another account, or another 4xx at Prepare: `failed`, never retried, health `down`.
@@ -90,7 +94,22 @@ export async function ensureCreateListJob(db: Db, issuer: string, n: number): Pr
     ON CONFLICT ("issuerName", "listNumber") WHERE "kind" = 'create_list' DO NOTHING`;
 }
 
-/** Records that entry (issuer, n, idx) must say `status` on CertNet; `db` is the status change's transaction. */
+/**
+ * Waits until the list (issuer, n) is confirmed on CertNet (its create_list job); throws when that job
+ * failed or `timeoutMs` passed. The queue confirms it; this only watches the table.
+ */
+export async function waitForListConfirmed(db: Db, issuer: string, n: number, timeoutMs: number): Promise<void> {
+  for (const until = Date.now() + timeoutMs; ; ) {
+    const job = await db.certNetStatusJob.findFirst({ where: { kind: 'create_list', issuerName: issuer, listNumber: n }, select: { state: true, lastError: true } });
+
+    if (job?.state === 'confirmed') return;
+    if (job?.state === 'failed') throw new Error(`${statusListIdOf(issuer, n)} could not be created on CertNet: ${job.lastError ?? 'failed'}`);
+    if (Date.now() >= until) throw new Error(`${statusListIdOf(issuer, n)} is not on CertNet yet (${job?.lastError ?? 'pending'})`);
+    await sleep(Math.min(250, Math.max(1, until - Date.now())));
+  }
+}
+
+/** Records that entry (issuer, n, idx) must be synced on CertNet (the job's `status` is informative only); `db` is the status change's transaction. */
 export async function enqueueSetStatus(db: Db, issuer: string, n: number, idx: number, status: VcCredentialStatus): Promise<void> {
   await db.certNetStatusJob.create({ data: { kind: 'set_status', issuerName: issuer, listNumber: n, statusListId: statusListIdOf(issuer, n), idx, status } });
 }
@@ -195,61 +214,56 @@ export class CertNetStatusQueue implements OnModuleInit, OnModuleDestroy {
     this.timer.unref();
   }
 
-  /** One pass: every due pending job in id order, one at a time (set_status waits for its list). */
+  /**
+   * One pass: every due pending job in id order, one at a time. A set_status job runs only once its
+   * list is confirmed on CertNet; until then the query leaves it out, so no number of such jobs can
+   * hold the head of the queue against other jobs.
+   */
   async drain(): Promise<void> {
-    const due = await this.prisma.certNetStatusJob.findMany({
-      where: { state: 'pending', nextAttemptAt: { lte: new Date() } },
-      orderBy: { id: 'asc' },
-      take: 100
-    });
+    const due = await this.prisma.$queryRaw<CertNetStatusJob[]>`
+      SELECT * FROM "CertNetStatusJob" j
+      WHERE j."state" = 'pending' AND j."nextAttemptAt" <= now()
+        AND (j."kind" = 'create_list' OR EXISTS (
+          SELECT 1 FROM "CertNetStatusJob" c
+          WHERE c."kind" = 'create_list' AND c."state" = 'confirmed' AND c."issuerName" = j."issuerName" AND c."listNumber" = j."listNumber"))
+      ORDER BY j."id" LIMIT 100`;
 
     for (const job of due) {
       if (this.stopped) return;
-      if (job.kind === 'set_status' && !(await this.listConfirmed(job))) continue;
 
       await this.attempt(job);
     }
   }
 
   /**
-   * Waits until the list (issuer, n) is confirmed on CertNet (its create_list job, ensured here);
-   * throws when the job failed or `timeoutMs` passed. For in-process callers that must verify a
-   * credential pointing at it right away (demo:provision-product).
+   * `down` when a job failed that is still the latest of its entry (set_status) or list (create_list),
+   * or one is pending for more than PENDING_ALERT_MS. A failed job a later one replaced does not count.
    */
-  async waitForList(issuer: string, n: number, timeoutMs = 60_000): Promise<void> {
-    await ensureCreateListJob(this.prisma, issuer, n);
-
-    for (const until = Date.now() + timeoutMs; ; ) {
-      const job = await this.prisma.certNetStatusJob.findFirst({ where: { kind: 'create_list', issuerName: issuer, listNumber: n }, select: { state: true, lastError: true } });
-
-      if (job?.state === 'confirmed') return;
-      if (job?.state === 'failed') throw new Error(`${statusListIdOf(issuer, n)} could not be created on CertNet: ${job.lastError ?? 'failed'}`);
-      if (Date.now() > until) throw new Error(`${statusListIdOf(issuer, n)} is not on CertNet yet (${job?.lastError ?? 'pending'})`);
-      await sleep(250);
-    }
-  }
-
-  /** `down` when a job failed, or one is pending for more than PENDING_ALERT_MS. */
   async check(): Promise<'up' | 'down'> {
-    const failed = await this.prisma.certNetStatusJob.count({ where: { state: 'failed' } });
+    const [{ failed }] = await this.prisma.$queryRaw<Array<{ failed: bigint }>>`
+      SELECT count(*) AS failed FROM "CertNetStatusJob" f
+      WHERE f."state" = 'failed' AND NOT EXISTS (
+        SELECT 1 FROM "CertNetStatusJob" l
+        WHERE l."kind" = f."kind" AND l."issuerName" = f."issuerName" AND l."listNumber" = f."listNumber"
+          AND l."idx" IS NOT DISTINCT FROM f."idx" AND l."id" > f."id")`;
     const old = await this.prisma.certNetStatusJob.count({ where: { state: 'pending', createdAt: { lt: new Date(Date.now() - PENDING_ALERT_MS) } } });
 
-    return failed === 0 && old === 0 ? 'up' : 'down';
+    return failed === 0n && old === 0 ? 'up' : 'down';
   }
 
-  private async listConfirmed(job: CertNetStatusJob): Promise<boolean> {
-    const create = await this.prisma.certNetStatusJob.findFirst({
-      where: { kind: 'create_list', issuerName: job.issuerName, listNumber: job.listNumber, state: 'confirmed' },
-      select: { id: true }
-    });
-
-    return create !== null;
-  }
 
   private async attempt(job: CertNetStatusJob): Promise<void> {
     try {
       await this.run(job);
       await this.prisma.certNetStatusJob.update({ where: { id: job.id }, data: { state: 'confirmed', confirmedAt: new Date(), lastError: null } });
+
+      // The entry is in sync with the ledger: older jobs of it have nothing left to do.
+      if (job.kind === 'set_status') {
+        await this.prisma.certNetStatusJob.updateMany({
+          where: { kind: 'set_status', issuerName: job.issuerName, listNumber: job.listNumber, idx: job.idx, id: { lt: job.id }, state: { in: ['pending', 'failed'] } },
+          data: { state: 'confirmed', confirmedAt: new Date(), lastError: `superseded by job ${job.id}` }
+        });
+      }
     } catch (error) {
       const reason = (error instanceof Error ? error.message : 'unknown error').slice(0, ERROR_MAX);
       const permanent = error instanceof Permanent || (this.signer !== undefined && error instanceof this.signer.UnsignedTxRefused);
@@ -276,11 +290,9 @@ export class CertNetStatusQueue implements OnModuleInit, OnModuleDestroy {
 
     if (!account) throw new Permanent(`no CertNet account key is loaded for ${job.issuerName}`);
 
-    const wanted = job.status as VcCredentialStatus | null;
+    const wanted = job.kind === 'set_status' ? await this.ledgerStatus(job) : null;
 
-    if (job.kind === 'set_status' && (job.idx === null || !['valid', 'suspended', 'revoked'].includes(wanted ?? ''))) throw new Permanent('the job has no index or status');
-
-    if (this.done(job, account, await this.read(job.statusListId))) return;
+    if (this.done(job, account, wanted, await this.read(job.statusListId))) return;
 
     const id = encodeURIComponent(job.statusListId);
     const [method, path, body, message, fields] =
@@ -297,7 +309,7 @@ export class CertNetStatusQueue implements OnModuleInit, OnModuleDestroy {
 
     if (prepared.status === 409) {
       // Already there (a create), or the chain's rule refused it: the list on CertNet decides.
-      if (this.done(job, account, await this.read(job.statusListId))) return;
+      if (this.done(job, account, wanted, await this.read(job.statusListId))) return;
       throw new Transient(`Prepare answered 409${codeOf(prepared.text)}`);
     }
 
@@ -312,7 +324,12 @@ export class CertNetStatusQueue implements OnModuleInit, OnModuleDestroy {
       throw new Transient('Prepare answered something else than JSON');
     }
 
-    const txBytes = account.signTx(unsigned, { chainId: this.chainId, message, contains: [account.address, job.statusListId], fields });
+    // Exactly what the fake gateway's Any form must hold (the signer refuses any other Any bytes for these messages).
+    const exactJson: Record<string, string | number> =
+      job.kind === 'create_list'
+        ? { signer: account.address, statusListId: job.statusListId, maxIndex: CERTNET_LIST_ENTRIES }
+        : { signer: account.address, statusListId: job.statusListId, index: job.idx!, status: wanted! };
+    const txBytes = account.signTx(unsigned, { chainId: this.chainId, message, contains: [account.address, job.statusListId], fields, exactJson });
     const sent = await this.request('POST', '/v1/tx/broadcast', { txBytes, mode: 'sync' });
 
     if (sent.status === 409 || sent.status === 429 || sent.status >= 500) throw new Transient(`the broadcast answered ${sent.status}${codeOf(sent.text)}`);
@@ -329,22 +346,34 @@ export class CertNetStatusQueue implements OnModuleInit, OnModuleDestroy {
     if (code !== 0) throw new Transient(`the chain did not apply the transaction (code ${Number.isSafeInteger(code) ? String(code) : 'missing'})`);
 
     for (let tries = 1; ; tries += 1) {
-      if (this.done(job, account, await this.read(job.statusListId))) return;
+      if (this.done(job, account, wanted, await this.read(job.statusListId))) return;
       if (tries === READBACK_TRIES) throw new Transient('broadcast, but not readable back yet');
       await sleep(READBACK_DELAY_MS);
     }
   }
 
-  /** Whether `list` (null: none on CertNet) already says what `job` wants; Permanent when it never will. */
-  private done(job: CertNetStatusJob, account: CertNetAccount, list: CertNetStatusList | null): boolean {
+  /** What the ledger says the entry of a set_status job is now (the row on CertNet that holds it); Permanent when no row does. */
+  private async ledgerStatus(job: CertNetStatusJob): Promise<VcCredentialStatus> {
+    if (job.idx === null) throw new Permanent('the job has no index');
+
+    const where = { issuerName: job.issuerName, statusListNumber: job.listNumber, statusIndex: job.idx, statusSource: 'certnet' as const };
+    const row = (await this.prisma.vcIssuedCredential.findFirst({ where, select: { status: true } })) ?? (await this.prisma.productEvent.findFirst({ where, select: { status: true } }));
+
+    if (!row) throw new Permanent(`no credential or event of ${job.issuerName} holds entry ${job.idx} of ${job.statusListId}`);
+
+    return row.status;
+  }
+
+  /** Whether `list` (null: none on CertNet) already says `wanted` (create_list: exists); Permanent when it never will. */
+  private done(job: CertNetStatusJob, account: CertNetAccount, wanted: VcCredentialStatus | null, list: CertNetStatusList | null): boolean {
     if (list === null) return false;
     if (list.owner !== account.address) throw new Permanent(`${job.statusListId} on CertNet is owned by another account than ${account.address}`);
     if (job.kind === 'create_list') return true;
 
     const current = list.entries.get(job.idx!) ?? 'valid';
 
-    if (current === job.status) return true;
-    if (current === 'revoked') throw new Permanent(`entry ${job.idx} is revoked on CertNet (final); ${job.status} cannot be written`);
+    if (current === wanted) return true;
+    if (current === 'revoked') throw new Permanent(`entry ${job.idx} is revoked on CertNet (final); ${wanted} cannot be written`);
 
     return false;
   }

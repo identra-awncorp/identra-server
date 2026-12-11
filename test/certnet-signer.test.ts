@@ -270,20 +270,48 @@ describe('signer: the status-list intents (ADR-0020 addendum 2026-12-12)', () =>
   const statusValue = (o: object) => Buffer.from(JSON.stringify({ signer: LOCALNET_TEST_ADDRESS, statusListId: ID, ...o })).toString('base64');
   const CREATE = '/fake.certnet.credstatus.v1.MsgCreateStatusList';
   const UPDATE = '/fake.certnet.credstatus.v1.MsgUpdateStatusEntry';
-  const create: SignIntent = { chainId: 'certnet-fake-local', message: 'MsgCreateStatusList', contains: [LOCALNET_TEST_ADDRESS, ID], fields: { status_list_id: ID } };
-  const update: SignIntent = { chainId: 'certnet-fake-local', message: 'MsgUpdateStatusEntry', contains: [LOCALNET_TEST_ADDRESS, ID], fields: { status_list_id: ID, index: '7', status: 'revoked' } };
+  const create: SignIntent = {
+    chainId: 'certnet-fake-local', message: 'MsgCreateStatusList', contains: [LOCALNET_TEST_ADDRESS, ID], fields: { status_list_id: ID },
+    exactJson: { signer: LOCALNET_TEST_ADDRESS, statusListId: ID, maxIndex: 1000 }
+  };
+  const update: SignIntent = {
+    chainId: 'certnet-fake-local', message: 'MsgUpdateStatusEntry', contains: [LOCALNET_TEST_ADDRESS, ID], fields: { status_list_id: ID, index: '7', status: 'suspended' },
+    exactJson: { signer: LOCALNET_TEST_ADDRESS, statusListId: ID, index: 7, status: 'suspended' }
+  };
   const signed = /^[A-Za-z0-9+/]+=*$/;
 
-  it('the protobuf-Any form is signed when its bytes hold the signer and the list id (fields apply to the @type form only)', () => {
+  it('the protobuf-Any form is signed only when its value is exactly the intended JSON (never opaque bytes: a revocation is final)', () => {
     assert.match(account().signTx(unsigned({ messages: [any(CREATE, statusValue({ maxIndex: 1000 }))] }), create), signed);
-    assert.match(account().signTx(unsigned({ messages: [any(UPDATE, statusValue({ index: 7, status: 'revoked' }))] }), update), signed);
+    assert.match(account().signTx(unsigned({ messages: [any(UPDATE, statusValue({ index: 7, status: 'suspended' }))] }), update), signed);
 
-    refuses(unsigned({ messages: [any(CREATE, statusValue({ statusListId: 'identra-truong-mau-certnet-2' }))] }), create, /does not contain identra-truong-mau-certnet-1$/, 'another list');
-    refuses(unsigned({ messages: [any(CREATE, Buffer.from(JSON.stringify({ statusListId: ID })).toString('base64'))] }), create, /does not contain certnet19rl4/, 'without the signer');
-    refuses(unsigned({ chainId: 'certnet-mainnet-1', messages: [any(CREATE, statusValue({}))] }), create, /is not the configured CERTNET_CHAIN_ID/, 'another chain');
-    refuses(unsigned({ messages: [any(UPDATE, statusValue({ index: 7, status: 'revoked' }))] }), create, /is not CertNet's MsgCreateStatusList/, 'an update for a create');
-    refuses(unsigned({ messages: [any(CREATE, statusValue({}))] }), update, /is not CertNet's MsgUpdateStatusEntry/, 'a create for an update');
-    refuses(unsigned({ messages: [any(UPDATE, statusValue({ index: 7, status: 'revoked' })), any('/cosmos.bank.v1beta1.MsgSend')] }), update, /2 messages; exactly one \(MsgUpdateStatusEntry\)/, 'an extra message');
+    // Everything `contains` alone let through: each holds the signer and the list id as substrings.
+    const exactly = /message is not exactly \{/;
+    const raw = (text: string) => Buffer.from(text).toString('base64');
+
+    for (const [name, value, intent] of [
+      ['another index', statusValue({ index: 8, status: 'suspended' }), update],
+      ['revoked instead of suspended', statusValue({ index: 7, status: 'revoked' }), update],
+      ['the index as a string', statusValue({ index: '7', status: 'suspended' }), update],
+      ['a create with maxIndex 1', statusValue({ maxIndex: 1 }), create],
+      ['a create without maxIndex', statusValue({}), create],
+      ['list identra-…-10 (the intended id is a substring of it)', statusValue({ statusListId: `${ID}0`, maxIndex: 1000 }), create],
+      ['an extra field', statusValue({ maxIndex: 1000, owner: 'certnet1other' }), create],
+      ['a reason not sent', statusValue({ index: 7, status: 'suspended', reason: 'x' }), update],
+      ['a missing signer', raw(JSON.stringify({ statusListId: ID, maxIndex: 1000, x: LOCALNET_TEST_ADDRESS })), create],
+      ['a duplicate key, the last one as intended', raw(`{"signer":"${LOCALNET_TEST_ADDRESS}","statusListId":"${ID}","index":99,"status":"suspended","index":7}`), update],
+      ['padded JSON', raw(` ${JSON.stringify({ signer: LOCALNET_TEST_ADDRESS, statusListId: ID, maxIndex: 1000 })}`), create],
+      ['protobuf bytes holding the values', Buffer.concat([Buffer.from([0x0a, 45]), Buffer.from(LOCALNET_TEST_ADDRESS), Buffer.from([0x12, ID.length]), Buffer.from(ID), Buffer.from([0x18, 0xe8, 0x07])]).toString('base64'), create],
+      ['not UTF-8', Buffer.concat([Buffer.from(JSON.stringify({ signer: LOCALNET_TEST_ADDRESS, statusListId: ID })), Buffer.from([0xff])]).toString('base64'), create]
+    ] as const) {
+      refuses(unsigned({ messages: [any(intent === create ? CREATE : UPDATE, value)] }), intent, exactly, name);
+    }
+
+    // No exactJson stated: never signed.
+    refuses(unsigned({ messages: [any(CREATE, statusValue({ maxIndex: 1000 }))] }), { ...create, exactJson: undefined }, /signed only against SignIntent\.exactJson, which is missing/, 'no exactJson');
+    refuses(unsigned({ chainId: 'certnet-mainnet-1', messages: [any(CREATE, statusValue({ maxIndex: 1000 }))] }), create, /is not the configured CERTNET_CHAIN_ID/, 'another chain');
+    refuses(unsigned({ messages: [any(UPDATE, statusValue({ index: 7, status: 'suspended' }))] }), create, /is not CertNet's MsgCreateStatusList/, 'an update for a create');
+    refuses(unsigned({ messages: [any(CREATE, statusValue({ maxIndex: 1000 }))] }), update, /is not CertNet's MsgUpdateStatusEntry/, 'a create for an update');
+    refuses(unsigned({ messages: [any(UPDATE, statusValue({ index: 7, status: 'suspended' })), any('/cosmos.bank.v1beta1.MsgSend')] }), update, /2 messages; exactly one \(MsgUpdateStatusEntry\)/, 'an extra message');
   });
 
   it('their @type form is refused, naming the gap: field numbers unknown until `certnetd tx encode`', () => {

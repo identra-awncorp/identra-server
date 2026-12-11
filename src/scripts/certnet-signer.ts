@@ -20,9 +20,17 @@
 // strings. Any other type, an unknown or missing field, or a non-string value is refused, never
 // guessed. The read-back after the broadcast is what checks the outcome. Known gap: the field numbers
 // of MsgCreateStatusList and MsgUpdateStatusEntry (x/credstatus) are not read yet (they need
-// `certnetd tx encode` on the chain), so their `@type` form is refused with a message saying so; their
-// protobuf-Any form is signed like any other. With `SignIntent.fields` a message in `@type` form must
-// also carry each named field with exactly that value (compared before encoding).
+// `certnetd tx encode` on the chain), so their `@type` form is refused with a message saying so. Their
+// protobuf-Any form is NOT signed as opaque bytes (a gateway could put another index, `revoked`, or a
+// smaller maxIndex there, and a revocation is final): only when `value` is UTF-8 JSON of an object whose
+// keys and values are exactly `SignIntent.exactJson`, written canonically as JSON.stringify writes it
+// (the fake gateway's encoding; a real chain would reject such bytes, so signing them changes nothing
+// there). Protobuf bytes, extra, missing or different fields, duplicate keys: refused. With `SignIntent.fields` a message in
+// `@type` form must also carry each named field with exactly that value (compared before encoding); when
+// the status messages' `@type` form is enabled later, the caller must name every field there.
+// Known limit: the gateway chooses `sequence`, so a signed (and so approved) message could be held and
+// broadcast later (a replay of an approved message); the status queue reads the list before every write
+// and syncs entries to the ledger, but cannot stop such a replay.
 //
 // The caller states what it means to sign (SignIntent) and anything else is refused, so a malicious or
 // compromised gateway cannot have this key sign another transaction: the chain id must be the
@@ -68,6 +76,8 @@ export interface SignIntent {
    * value (compared before encoding; the server encodes from them). `contains` applies to both forms.
    */
   fields?: Readonly<Record<string, string>>;
+  /** Required for the status-list messages in protobuf-Any form: `value` must be UTF-8 JSON of exactly this object. */
+  exactJson?: Readonly<Record<string, string | number>>;
 }
 
 /** The status-list messages of x/credstatus, whose protobuf field numbers are not known yet. */
@@ -260,6 +270,33 @@ function encodeCertNetMessage(m: Record<string, unknown>, i: number, fields?: Si
   return { typeUrl: typeUrl as string, value: message(...parts.map(([, bytes]) => bytes)) };
 }
 
+/** A status message's Any bytes: exactly `intent.exactJson` as canonical UTF-8 JSON, else UnsignedTxRefused. */
+function checkExactJson(bytes: Buffer, intent: SignIntent): void {
+  const expected = intent.exactJson;
+
+  if (!isObject(expected)) throw new UnsignedTxRefused(`the ${intent.message} message is signed only against SignIntent.exactJson, which is missing`);
+
+  let parsed: unknown;
+
+  try {
+    const text = new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+
+    parsed = JSON.parse(text);
+    // Canonical only (as JSON.stringify writes it): no duplicate key, no padding to hide one.
+    if (JSON.stringify(parsed) !== text) parsed = undefined;
+  } catch {
+    parsed = undefined;
+  }
+
+  const keys = isObject(parsed) ? Object.keys(parsed).sort() : null;
+  const exact =
+    keys !== null &&
+    keys.join('\u0000') === Object.keys(expected).sort().join('\u0000') &&
+    keys.every((k) => (parsed as Record<string, unknown>)[k] === expected[k]);
+
+  if (!exact) throw new UnsignedTxRefused(`the ${intent.message} message is not exactly ${JSON.stringify(expected)} (only that JSON form is signed for it)`);
+}
+
 /** `tx` when it is exactly what `intent` states, else UnsignedTxRefused. */
 function checkIntent(tx: UnsignedTx, intent: SignIntent): UnsignedTx {
   // A JavaScript caller may omit the intent: never sign then.
@@ -272,6 +309,9 @@ function checkIntent(tx: UnsignedTx, intent: SignIntent): UnsignedTx {
   if (!typeUrlPattern(intent.message).test(typeUrl)) throw new UnsignedTxRefused(`the message type ${JSON.stringify(typeUrl)} is not CertNet's ${intent.message}`);
 
   const bytes = Buffer.from(value);
+
+  // Only the `@type` form has a layout for these, and it is refused above; so this is the Any form.
+  if (STATUS_MESSAGES.includes(intent.message)) checkExactJson(bytes, intent);
 
   for (const expected of intent.contains) {
     if (!bytes.includes(Buffer.from(expected, 'utf8'))) throw new UnsignedTxRefused(`the ${intent.message} message does not contain ${expected}`);
