@@ -10,10 +10,13 @@
 // by hand, proto3 style: a scalar or string equal to its default is omitted.
 //
 // Known gap of the contract: it says only that `messages` is "an array of objects", and CertNet's
-// protobuf definitions are not in the package. Only messages in protobuf-Any JSON form
-// `{ "typeUrl": string, "value": "<base64>" }` are signed, `value` taken as opaque bytes; any other
-// form is refused, never guessed. The script cannot decode such a message: the read-back after the
-// broadcast is what checks the outcome.
+// protobuf definitions are not in the package. Two forms are signed: protobuf-Any JSON
+// `{ "typeUrl": string, "value": "<base64>" }` (`value` taken as opaque bytes), and the JSON form the
+// CertNet testnet gateway answers, `{ "@type": "/certnet.<module>.v1.<Msg>", <snake_case fields> }`,
+// for the messages in CERTNET_MESSAGES only: their field numbers were read on 11/12/2026 from the
+// chain's own CLI (`certnetd tx encode` on certnet-testnet-1, then decoding the bytes), all fields
+// strings. Any other type, an unknown or missing field, or a non-string value is refused, never
+// guessed. The read-back after the broadcast is what checks the outcome.
 //
 // The caller states what it means to sign (SignIntent) and anything else is refused, so a malicious or
 // compromised gateway cannot have this key sign another transaction: the chain id must be the
@@ -161,6 +164,8 @@ function checkUnsignedTx(u: unknown, address: string): UnsignedTx {
   if (!Array.isArray(u.messages) || u.messages.length === 0) throw new UnsignedTxRefused('the transaction has no message');
 
   const messages = u.messages.map((m: unknown, i: number) => {
+    if (isObject(m) && '@type' in m) return encodeCertNetMessage(m, i);
+
     const any = isObject(m) && Object.keys(m).sort().join() === 'typeUrl,value' ? m : null;
 
     if (!any || typeof any.typeUrl !== 'string' || !/^\/[\x21-\x7e]{1,255}$/.test(any.typeUrl) || typeof any.value !== 'string' || !BASE64.test(any.value) || Buffer.from(any.value, 'base64').toString('base64') !== any.value) {
@@ -179,6 +184,54 @@ function checkUnsignedTx(u: unknown, address: string): UnsignedTx {
     fee: { amount, gas: uint64(fee.gas, 'fee.gas') },
     messages
   };
+}
+
+/**
+ * CertNet messages signed from the gateway's `@type` JSON form: field name → [field number, repeated].
+ * Every field is a proto3 string (an empty one is omitted, as the chain encodes it). Read from
+ * `certnetd tx encode` on certnet-testnet-1 (11/12/2026); test/certnet-signer.test.ts holds the
+ * bytes the chain produced and checks this table gives the same.
+ */
+export const CERTNET_MESSAGES: Readonly<Record<string, Readonly<Record<string, readonly [number, boolean]>>>> = {
+  '/certnet.did.v1.MsgCreateDid': {
+    creator: [1, false], did: [2, false], key_fragment: [3, false], jwk_kty: [4, false], jwk_crv: [5, false], jwk_x: [6, false], jwk_y: [7, false]
+  },
+  '/certnet.trust.v1.MsgRegisterIssuer': {
+    creator: [1, false], issuer_did: [2, false], scopes: [3, true], vc_types: [4, true], accrediting_body_id: [5, false],
+    accrediting_body_name: [6, false], display_name: [7, false], valid_from: [8, false], valid_until: [9, false]
+  }
+};
+
+/** A message in the gateway's `@type` JSON form, encoded as the chain does, or UnsignedTxRefused. */
+function encodeCertNetMessage(m: Record<string, unknown>, i: number): { typeUrl: string; value: Uint8Array } {
+  const typeUrl = m['@type'];
+  const layout = typeof typeUrl === 'string' && Object.hasOwn(CERTNET_MESSAGES, typeUrl) ? CERTNET_MESSAGES[typeUrl] : undefined;
+
+  if (!layout) throw new UnsignedTxRefused(`messages[${i}] has @type ${JSON.stringify(typeUrl)}, which this signer has no field numbers for`);
+
+  const parts: Array<[number, Uint8Array]> = [];
+
+  for (const [name, v] of Object.entries(m)) {
+    if (name === '@type') continue;
+
+    const field = Object.hasOwn(layout, name) ? layout[name] : undefined;
+
+    if (!field) throw new UnsignedTxRefused(`messages[${i}] (${typeUrl}) has the unknown field ${JSON.stringify(name)}`);
+
+    const [no, repeated] = field;
+    const values = repeated ? v : [v];
+
+    if (!Array.isArray(values) || values.some((s) => typeof s !== 'string')) throw new UnsignedTxRefused(`messages[${i}].${name} is not ${repeated ? 'a list of strings' : 'a string'}`);
+    // A repeated string is written even when empty; a singular one is omitted when empty (proto3).
+    for (const s of values as string[]) parts.push([no, repeated ? bytesField(no, new TextEncoder().encode(s)) : stringField(no, s)]);
+  }
+
+  for (const name of Object.keys(layout)) if (!(name in m)) throw new UnsignedTxRefused(`messages[${i}] (${typeUrl}) has no ${name}`);
+
+  // Field-number order, entries of a repeated field in their order (stable sort), as the chain writes them.
+  parts.sort((a, b) => a[0] - b[0]);
+
+  return { typeUrl: typeUrl as string, value: message(...parts.map(([, bytes]) => bytes)) };
 }
 
 /** `tx` when it is exactly what `intent` states, else UnsignedTxRefused. */

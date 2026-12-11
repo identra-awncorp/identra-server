@@ -103,7 +103,6 @@ describe('certnet:register signer: transactions', () => {
 
   it('refuses a message not in protobuf-Any JSON form: needs CertNet\'s message definitions, nothing signed', () => {
     const forms: unknown[] = [
-      { '@type': '/certnet.did.v1.MsgCreateDid', signer: LOCALNET_TEST_ADDRESS },
       { type: 'certnet/MsgCreateDid', value: { signer: LOCALNET_TEST_ADDRESS } },
       { typeUrl: '/fake.certnet.did.v1.MsgCreateDid', value: { signer: LOCALNET_TEST_ADDRESS } },
       { type_url: '/fake.certnet.did.v1.MsgCreateDid', value: VALUE_2 },
@@ -118,6 +117,55 @@ describe('certnet:register signer: transactions', () => {
     for (const form of forms) {
       assert.throws(() => account().signTx(unsigned({ messages: [{ typeUrl: '/fake.certnet.did.v1.MsgCreateDid', value: VALUE_2 }, form] }), INTENT), (e: Error) =>
         e instanceof UnsignedTxRefused && /messages\[1\] is not in protobuf-Any JSON form.*CertNet's protobuf message definitions/.test(e.message), JSON.stringify(form));
+    }
+  });
+
+  // The chain's own encoding (certnetd tx encode on certnet-testnet-1, 11/12/2026) of a TxBody holding one message
+  // in the gateway's `@type` JSON form, every field a distinct marker so a wrong field number cannot pass.
+  const CHAIN_DID = { '@type': '/certnet.did.v1.MsgCreateDid', creator: 'AAcreator', did: 'BBdid', jwk_crv: 'CCcrv', jwk_kty: 'DDkty', jwk_x: 'EEx', jwk_y: 'FFy', key_fragment: 'GGfrag' };
+  const CHAIN_DID_TX = 'ClQKUgocL2NlcnRuZXQuZGlkLnYxLk1zZ0NyZWF0ZURpZBIyCglBQWNyZWF0b3ISBUJCZGlkGgZHR2ZyYWciBUREa3R5KgVDQ2NydjIDRUV4OgNGRnkSAhIA';
+  const CHAIN_REG = {
+    '@type': '/certnet.trust.v1.MsgRegisterIssuer', accrediting_body_id: 'AAabid', accrediting_body_name: 'BBabname', creator: 'CCcreator', display_name: 'DDname',
+    issuer_did: 'EEdid', scopes: ['FFscope1', 'FFscope2'], valid_from: 'GGfrom', valid_until: 'HHuntil', vc_types: ['IIvct1', 'IIvct2']
+  };
+  const CHAIN_REG_TX = 'CosBCogBCiMvY2VydG5ldC50cnVzdC52MS5Nc2dSZWdpc3Rlcklzc3VlchJhCglDQ2NyZWF0b3ISBUVFZGlkGghGRnNjb3BlMRoIRkZzY29wZTIiBklJdmN0MSIGSUl2Y3QyKgZBQWFiaWQyCEJCYWJuYW1lOgZERG5hbWVCBkdHZnJvbUoHSEh1bnRpbBICEgA=';
+  /** Field 1 (TxBody) of a Tx / TxRaw in base64. */
+  const bodyOf = (b64: string) => {
+    const b = Buffer.from(b64, 'base64');
+    let o = 1, len = 0, shift = 0, c: number;
+    do { c = b[o++]!; len += (c & 0x7f) * 2 ** shift; shift += 7; } while (c & 0x80);
+    assert.equal(b[0], 0x0a);
+    return b.subarray(o, o + len).toString('base64');
+  };
+
+  it('signs the gateway\'s @type JSON form of MsgCreateDid and MsgRegisterIssuer into exactly the TxBody the chain encodes', () => {
+    const did = account().signTx(unsigned({ messages: [CHAIN_DID] }), { chainId: 'certnet-fake-local', message: 'MsgCreateDid', contains: ['BBdid', 'EEx', 'FFy'] });
+    assert.equal(bodyOf(did), bodyOf(CHAIN_DID_TX));
+    const reg = account().signTx(unsigned({ messages: [CHAIN_REG] }), { chainId: 'certnet-fake-local', message: 'MsgRegisterIssuer', contains: ['EEdid', 'DDname', 'IIvct1'] });
+    assert.equal(bodyOf(reg), bodyOf(CHAIN_REG_TX));
+    // An empty string field is omitted, as the chain does (the gateway sends accrediting_body_id: "").
+    const empty = account().signTx(unsigned({ messages: [{ ...CHAIN_REG, accrediting_body_id: '', accrediting_body_name: '' }] }), { chainId: 'certnet-fake-local', message: 'MsgRegisterIssuer', contains: [] });
+    assert.ok(!Buffer.from(bodyOf(empty), 'base64').includes(Buffer.from('AAabid')) && bodyOf(empty).length < bodyOf(reg).length);
+  });
+
+  it('refuses a @type message it has no field numbers for, or one with an unknown, missing or non-string field: nothing signed', () => {
+    const intent: SignIntent = { chainId: 'certnet-fake-local', message: 'MsgCreateDid', contains: [] };
+    const cases: Array<[unknown, RegExp]> = [
+      [{ ...CHAIN_DID, '@type': '/certnet.did.v1.MsgAddVerificationMethod' }, /no field numbers for/],
+      [{ ...CHAIN_DID, '@type': '/cosmos.bank.v1beta1.MsgSend' }, /no field numbers for/],
+      [{ ...CHAIN_DID, '@type': 7 }, /no field numbers for/],
+      [{ ...CHAIN_DID, '@type': 'constructor' }, /no field numbers for/],
+      [{ ...CHAIN_DID, controller: 'x' }, /unknown field "controller"/],
+      [{ '@type': '/certnet.did.v1.MsgCreateDid', signer: LOCALNET_TEST_ADDRESS }, /unknown field "signer"/],
+      [(({ jwk_y: _y, ...rest }) => rest)(CHAIN_DID), /has no jwk_y/],
+      [{ ...CHAIN_DID, jwk_x: 12 }, /jwk_x is not a string/],
+      [{ ...CHAIN_DID, did: ['BBdid'] }, /did is not a string/],
+      [{ ...CHAIN_REG, scopes: 'education' }, /scopes is not a list of strings/],
+      [{ ...CHAIN_REG, vc_types: [1] }, /vc_types is not a list of strings/]
+    ];
+
+    for (const [m, re] of cases) {
+      assert.throws(() => account().signTx(unsigned({ messages: [m] }), intent), (e: Error) => e instanceof UnsignedTxRefused && re.test(e.message), JSON.stringify(m));
     }
   });
 
