@@ -105,13 +105,19 @@ The school portal's sample accounts: Deploy, step 7.
   Nothing about a presentation is written to Postgres or to the log, which carries only the
   first 8 characters of the session id, the outcome and the failing check code.
 
-### DID issuer (DPKI, `truong-mau-certnet`): not deployed
+### DID issuer (DPKI, `truong-mau-certnet`): on, CertNet testnet (since 2026-12-11)
 
-**Production needs no change, and DPKI is not part of the production deployment yet.** The DID
-trust path (ADR-0020) is off unless `CERTNET_GATEWAY_URL` and `CERTNET_NETWORK` are set, and they
-are not set on the VPS: the DID issuer `truong-mau-certnet` then does not exist (its routes are
-`404`, it is not in health, its keys are not looked for). ADR-0020 §10 keeps it off the VPS until
-CertNet has a testnet.
+The DID trust path (ADR-0020) is on when `CERTNET_GATEWAY_URL` and `CERTNET_NETWORK` are set in
+`/etc/identra/server.env` (`docker-compose.prod.yml` passes both to the api). On the VPS they are
+`https://api-certnet.awncorp.vn` and `testnet` (CertNet's testnet, run on the same VPS from
+`/srv/awncorp/certnet-api`). Removing both lines and running `up -d` turns it off again: the DID
+issuer `truong-mau-certnet` then does not exist (its routes are `404`, it is not in health, its
+keys are not looked for). The school is `did:certnet:testnet:f470765d4697dd02009ed23ed012d01f`,
+recorded as a recognised issuer of the diploma type by the testnet's sample accrediting body;
+its registrar password is in `/etc/identra/demo-registrar-password-certnet`. The website must
+be built with `VITE_CERTNET_GATEWAY_URL` and `VITE_CERTNET_NETWORK` (the trial wallet asks the
+gateway from the browser; the nginx CSP allows it in `connect-src`). Check it end to end with
+`npm run smoke:prod:dpki` in `e2e/`.
 
 Whatever the CERTNET variables, startup now refuses an `IDENTRA_DEPLOYMENT` other than
 `production` or unset (e.g. `staging`), CertNet off included. `docker-compose.prod.yml` sets
