@@ -1,4 +1,4 @@
-// npm run certnet:register [-- did | recognise [<org>]] — registers the hosted DID issuers (ADR-0020
+// npm run certnet:register [-- did | recognise [<org>] | status-list <org> [<n>]] — registers the hosted DID issuers and the DID verifier (ADR-0020
 // decisions 7 and 14, docs/vc-api.md §4) on CertNet through its gateway, contract 0.2.0
 // (non-custodial: every write is Prepare → sign here → POST /v1/tx/broadcast). Run once per
 // environment; idempotent.
@@ -11,18 +11,26 @@
 //              already there with this key and this account as controller is taken as ours (a rerun
 //              after a lost answer), anything else there is refused. Otherwise POST /v1/dids, sign,
 //              broadcast, read the document back until visible and write did.json once it holds
-//              exactly this key under <did>#key-1 in assertionMethod and, when the gateway says, this
-//              account as controller.
+//              exactly this key under <did>#key-1 in assertionMethod (an issuer) or authentication (the
+//              verifier nha-tuyen-dung-certnet, which signs its OpenID4VP requests with it) and, when the
+//              gateway says, this account as controller.
 //   recognise  the accrediting body's step, test deployments only (refused in production and on
 //              mainnet): GET the trust record of the DID in did.json; when there is none, POST
 //              /v1/trust-registry/issuers (displayName, vcTypes, scopes) signed by the accreditor's key
 //              file CERTNET_ACCREDITOR_KEY_FILE, broadcast, read back. vcTypes [diploma], scopes
 //              [education] for a school; for a product organisation exactly its own stage's type
-//              [productStageVct(congDoan)] (ADR-0020 addendum), scopes [supply-chain]. The record read
-//              back decides: recognised for that type, or exit 4.
+//              [productStageVct(congDoan)] (ADR-0020 addendum), scopes [supply-chain]; for the verifier
+//              exactly [VERIFIER_ROLE_TYPE] (addendum 2026-12-12, TEMPORARY until CertNet has a verifier
+//              registry), scopes [verification]. The record read back decides: recognised for that
+//              type, or exit 4.
 //   (none)     both, in that order.
 //   <org>      only this hosted DID organisation (default: every one: truong-mau-certnet,
-//              nha-san-xuat-certnet, kiem-dinh-certnet, phan-phoi-certnet).
+//              nha-san-xuat-certnet, kiem-dinh-certnet, phan-phoi-certnet, nha-tuyen-dung-certnet).
+//   status-list <org> [<n>]
+//              a DID issuer's status list identra-<org>-<n> on CertNet (default n 1; the server's
+//              status queue also creates it when CERTNET_STATUS_LISTS is on): POST /v1/credential-statuses
+//              (maxIndex 1000) signed by orgs/<org>/certnet-account.key unless it exists, then read back
+//              until it is there with this account as owner (exit 3 when another account owns it).
 //
 // Account key files hold a BIP-39 English mnemonic (path m/44'/118'/0'/0/0) or 64 hex digits of a
 // secp256k1 key: a regular file, mode 600. An existing account (e.g. a funded one) is used by placing
@@ -35,9 +43,11 @@
 // sign anything else; otherwise exit 2, nothing signed or sent:
 //   - chainId equal to CERTNET_CHAIN_ID (required before anything is signed; exit 1 without it);
 //   - exactly one message, typeUrl `/` + dot-separated lowercase package segments of which one is
-//     exactly `certnet` + `.MsgCreateDid` (did) or `.MsgRegisterIssuer` (recognise);
-//   - its bytes contain, as UTF-8, the DID, the signer address and the key's x and y (did) or the
-//     issuer DID, the display name and the type recognised (recognise), and name no other did:certnet DID;
+//     exactly `certnet` + `.MsgCreateDid` (did), `.MsgRegisterIssuer` (recognise) or
+//     `.MsgCreateStatusList` (status-list; its `@type` form is refused until its field numbers are known);
+//   - its bytes contain, as UTF-8, the DID, the signer address and the key's x and y (did), the
+//     issuer DID, the display name and the type recognised (recognise), or the signer address and the
+//     list id (status-list), and name no other did:certnet DID than the one meant (did, recognise);
 //   - gas at most 2,000,000 and at most one fee coin of at most 1,000,000 (MAX_GAS, MAX_FEE_AMOUNT in
 //     certnet-signer.ts: deliberate caps; raise them knowingly if a real network needs more).
 //
@@ -59,12 +69,12 @@ import { accessSync, constants, lstatSync, mkdirSync, readFileSync, writeFileSyn
 import { isAbsolute, join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 
-import { createCertNetTrustRegistry, isCertNetDid, normalizeEcPublicJwk, productStageVct, VCT, type HttpFetch } from '@identra/sdk-core';
+import { createCertNetTrustRegistry, isCertNetDid, normalizeEcPublicJwk, parseCertNetStatusList, productStageVct, VCT, VERIFIER_ROLE_TYPE, type HttpFetch } from '@identra/sdk-core';
 import { createFileKeyStore } from '@identra/sdk-server';
 
 import { certnetConfig, CertNetConfig } from '../config/env.validation';
 import { createGatewayFetch } from '../vc/gateway-fetch';
-import { HOSTED_ISSUERS, type HostedIssuerEntry } from '../vc/hosted-issuers';
+import { HOSTED_ISSUERS, HOSTED_VERIFIERS, type HostedIssuerEntry } from '../vc/hosted-issuers';
 import { MAX_FEE_AMOUNT, MAX_GAS, newAccountSecret, readAccount, UnsignedTxRefused, type CertNetAccount } from './certnet-signer';
 
 const FRAGMENT = 'key-1';
@@ -76,6 +86,8 @@ const READBACK_TRIES = 8;
 const READBACK_DELAY_MS = 1000;
 /** The X.509 issuing files: an organisation issues on one path only (ADR-0020 decision 1). */
 const ISSUING_FILES = ['vc', 'vc-product', 'status'].flatMap((f) => [`${f}.key.pem`, `${f}.chain.pem`]);
+/** The entries of a status list created on CertNet (the contract's default, sent explicitly). */
+const STATUS_LIST_ENTRIES = 1000;
 
 class Stop extends Error {
   constructor(
@@ -147,14 +159,17 @@ function didFor(network: CertNetConfig['network'], jwk: PublicJwk): string {
   return `did:certnet:${network}:${thumbprint.subarray(0, 16).toString('hex')}`;
 }
 
+/** The relation of the DID's key: an issuer signs credentials (assertionMethod), the verifier requests (authentication). */
+type Relation = 'assertionMethod' | 'authentication';
+
 /**
  * Why a DidResolutionResult is not `did` holding exactly `jwk` as its only verification method
- * `<did>#key-1` (controller the DID), listed alone in assertionMethod, not deactivated, with
+ * `<did>#key-1` (controller the DID), listed alone in `relation`, not deactivated, with
  * `metadata.controllerAddress` (when given) our account; null when it is.
  */
-function didMismatch(body: unknown, did: string, jwk: PublicJwk, account: string): string | null {
+function didMismatch(body: unknown, did: string, jwk: PublicJwk, account: string, relation: Relation): string | null {
   const { did: answered, document: doc, metadata } = (typeof body === 'object' && body !== null ? body : {}) as { did?: unknown; document?: Record<string, unknown>; metadata?: Record<string, unknown> };
-  const notOurKey = `does not hold exactly this key as <did>#${FRAGMENT} in assertionMethod`;
+  const notOurKey = `does not hold exactly this key as <did>#${FRAGMENT} in ${relation}`;
 
   if (answered !== did || typeof doc !== 'object' || doc === null || doc.id !== did) return notOurKey;
 
@@ -163,10 +178,10 @@ function didMismatch(body: unknown, did: string, jwk: PublicJwk, account: string
   const vm = (Array.isArray(vms) && vms.length === 1 ? vms[0] : null) as { id?: unknown; controller?: unknown; publicKeyJwk?: Record<string, unknown> } | null;
   // The SDK's own normaliser: refuses every private member and a point off the curve.
   const key = normalizeEcPublicJwk(vm?.publicKeyJwk);
-  const assertion = doc.assertionMethod;
+  const listed = doc[relation];
 
   if (vm?.id !== kid || vm.controller !== did || key === null || key.x !== jwk.x || key.y !== jwk.y) return notOurKey;
-  if (!Array.isArray(assertion) || assertion.length === 0 || !assertion.every((entry) => entry === kid)) return notOurKey;
+  if (!Array.isArray(listed) || listed.length === 0 || !listed.every((entry) => entry === kid)) return notOurKey;
 
   const meta = typeof metadata === 'object' && metadata !== null ? metadata : {};
 
@@ -176,7 +191,7 @@ function didMismatch(body: unknown, did: string, jwk: PublicJwk, account: string
   return null;
 }
 
-async function request(ctx: Context, method: 'GET' | 'POST', path: string, body?: unknown): Promise<{ status: number; json: unknown }> {
+async function request(ctx: Context, method: 'GET' | 'POST' | 'PUT', path: string, body?: unknown): Promise<{ status: number; json: unknown }> {
   let res: Awaited<ReturnType<HttpFetch>>;
 
   try {
@@ -230,7 +245,7 @@ function refusal(step: string, status: number, json: unknown, account: string, w
  * Prepare (POST `path` with our signerAddress), sign if it is exactly one `message` holding `contains`
  * on CERTNET_CHAIN_ID within the fee caps, broadcast; returns once the chain answered code 0.
  */
-async function writeTx(ctx: Context, account: CertNetAccount, path: string, body: Record<string, unknown>, what: string, message: string, contains: string[], did: string): Promise<void> {
+async function writeTx(ctx: Context, account: CertNetAccount, path: string, body: Record<string, unknown>, what: string, message: string, contains: string[], did?: string): Promise<void> {
   if (!ctx.chainId) throw new Stop('set CERTNET_CHAIN_ID (the chain id of the CertNet network) before anything is signed; nothing was sent', 1);
 
   const prepared = await request(ctx, 'POST', path, { signerAddress: account.address, ...body });
@@ -240,7 +255,7 @@ async function writeTx(ctx: Context, account: CertNetAccount, path: string, body
   let txBytes: string;
 
   try {
-    txBytes = account.signTx(prepared.json, { chainId: ctx.chainId, message, contains, did });
+    txBytes = account.signTx(prepared.json, { chainId: ctx.chainId, message, contains, ...(did === undefined ? {} : { did }) });
   } catch (error) {
     if (error instanceof UnsignedTxRefused) throw new Stop(`POST ${path}: the gateway's transaction is not signed: ${error.message}; nothing was sent`, 2);
     throw error;
@@ -307,7 +322,7 @@ function createOnce(path: string, content: () => string, label: string): void {
 }
 
 /** Steps (a) and (b) for one organisation. */
-async function registerDid(ctx: Context, org: string): Promise<void> {
+async function registerDid(ctx: Context, org: string, relation: Relation): Promise<void> {
   const dir = join(ctx.keysDir, 'orgs', org);
   const keyPath = join(dir, 'did.key.pem');
   const accountPath = join(dir, ACCOUNT_FILE);
@@ -359,7 +374,7 @@ async function registerDid(ctx: Context, org: string): Promise<void> {
         ctx,
         account,
         '/v1/dids',
-        { did, network: ctx.certnet.network, verificationMethods: [{ idFragment: FRAGMENT, type: 'JsonWebKey2020', publicKeyJwk, purposes: ['assertionMethod'] }] },
+        { did, network: ctx.certnet.network, verificationMethods: [{ idFragment: FRAGMENT, type: 'JsonWebKey2020', publicKeyJwk, purposes: [relation] }] },
         'create this DID',
         'MsgCreateDid',
         // The key as the message carries it (the fake gateway and the stub: the JWK's base64url x and y).
@@ -373,7 +388,7 @@ async function registerDid(ctx: Context, org: string): Promise<void> {
       throw new Stop(`GET ${didPath}: answered HTTP ${existing.status}${codeOf(existing.json) ? ` ${codeOf(existing.json)}` : ''}; nothing sent`, 2);
     }
 
-    const mismatch = didMismatch(answer, did, publicKeyJwk, account.address);
+    const mismatch = didMismatch(answer, did, publicKeyJwk, account.address, relation);
 
     if (mismatch !== null) throw new Stop(`${did} on CertNet ${mismatch}; did.json was not written`, 3);
 
@@ -389,15 +404,21 @@ async function registerDid(ctx: Context, org: string): Promise<void> {
   }
 }
 
-/** What a hosted DID organisation is recognised for: a school for diplomas, a product organisation for its stage only. */
-function recognitionOf(issuer: Extract<HostedIssuerEntry, { identification: 'did' }>): { vcType: string; scopes: string[]; what: string; onlyThisType: boolean } {
+type Recognition = { vcType: string; scopes: string[]; what: string; onlyThisType: boolean };
+
+/**
+ * What a hosted DID organisation is recognised for: a school for diplomas, a product organisation for
+ * its stage only, the verifier for the verifier role only.
+ */
+function recognitionOf(issuer: Extract<HostedIssuerEntry, { identification: 'did' }> | 'verifier'): Recognition {
+  if (issuer === 'verifier') return { vcType: VERIFIER_ROLE_TYPE, scopes: ['verification'], what: 'the verifier role', onlyThisType: true };
   if (issuer.kind === 'product') return { vcType: productStageVct(issuer.congDoan)!, scopes: ['supply-chain'], what: `product events of stage ${issuer.congDoan}`, onlyThisType: true };
 
   return { vcType: VCT.diploma, scopes: ['education'], what: 'diplomas', onlyThisType: false };
 }
 
 /** Step (c) for one organisation. */
-async function recognise(ctx: Context, org: string, displayName: string, { vcType, scopes, what, onlyThisType }: ReturnType<typeof recognitionOf>): Promise<void> {
+async function recognise(ctx: Context, org: string, displayName: string, { vcType, scopes, what, onlyThisType }: Recognition): Promise<void> {
   const label = `orgs/${org}/did.json`;
   const dir = join(ctx.keysDir, 'orgs', org);
   let did: unknown;
@@ -455,7 +476,8 @@ async function recognise(ctx: Context, org: string, displayName: string, { vcTyp
   }
 
   // A product organisation is recognised for its own stage's type and nothing else (a record that also
-  // holds another type would let it sign other stages): an existing record must say exactly that.
+  // holds another type would let it sign other stages), the verifier for its role only (a record also
+  // holding a credential type would make it an issuer of those): an existing record must say exactly that.
   const types = (existing.json as { vcTypes?: unknown } | null)?.vcTypes;
 
   if (onlyThisType && existing.status === 200 && !(Array.isArray(types) && types.length === 1 && types[0] === vcType)) {
@@ -470,13 +492,55 @@ async function recognise(ctx: Context, org: string, displayName: string, { vcTyp
   console.log(`certnet:register: ${org}: ${did}: ${outcome}; the trust registry says: recognised for ${what}${name}`);
 }
 
-const DID_ORGS: readonly string[] = HOSTED_ISSUERS.filter((i) => i.identification === 'did').map((i) => i.name);
-const HELP = `usage: npm run certnet:register [-- did | recognise [<org>] | help]
-  did        create the DID of each hosted DID organisation on CertNet (contract 0.2.0: Prepare, sign here, broadcast, read back)
+/**
+ * Step `status-list`: the list identra-<org>-<n> on CertNet, owned by the organisation's account
+ * (the same list the server's status queue creates; DESIGN A2). Exit 3 when another account owns it.
+ */
+async function statusList(ctx: Context, org: string, n: number): Promise<void> {
+  const dir = join(ctx.keysDir, 'orgs', org);
+  const accountLabel = `orgs/${org}/${ACCOUNT_FILE}`;
+  const id = `identra-${org}-${n}`;
+  const path = `/v1/credential-statuses/${encodeURIComponent(id)}`;
+
+  checkOrgDir(dir, org);
+
+  const account = accountOf(join(dir, ACCOUNT_FILE), accountLabel);
+  const owned = (json: unknown) => {
+    const list = parseCertNetStatusList(id, json);
+
+    if (!list) throw new Stop(`GET ${path}: the answer is not the contract's status list`, 2);
+    if (list.owner !== account.address) throw new Stop(`${id} on CertNet is owned by ${list.owner}, not ${account.address} (${accountLabel})`, 3);
+  };
+  const existing = await request(ctx, 'GET', path);
+
+  if (existing.status === 200) {
+    owned(existing.json);
+    console.log(`certnet:register: ${org}: ${id} is already on CertNet, owned by ${account.address}; nothing sent`);
+
+    return;
+  }
+
+  if (existing.status !== 404) throw new Stop(`GET ${path}: answered HTTP ${existing.status}${codeOf(existing.json) ? ` ${codeOf(existing.json)}` : ''}; nothing sent`, 2);
+
+  await writeTx(ctx, account, '/v1/credential-statuses', { statusListId: id, maxIndex: STATUS_LIST_ENTRIES }, 'create status lists', 'MsgCreateStatusList', [account.address, id]);
+  owned(await readBack(ctx, path));
+  console.log(`certnet:register: ${org}: created ${id} (maxIndex ${STATUS_LIST_ENTRIES}), owned by ${account.address}`);
+}
+
+const DID_ISSUERS: readonly string[] = HOSTED_ISSUERS.filter((i) => i.identification === 'did').map((i) => i.name);
+const DID_VERIFIERS = HOSTED_VERIFIERS.filter((v) => v.identification === 'did');
+const DID_ORGS: readonly string[] = [...DID_ISSUERS, ...DID_VERIFIERS.map((v) => v.name)];
+const HELP = `usage: npm run certnet:register [-- did | recognise [<org>] | status-list <org> [<n>] | help]
+  did        create the DID of each hosted DID organisation on CertNet (contract 0.2.0: Prepare, sign here, broadcast, read back);
+             an issuer's key in assertionMethod, the verifier's in authentication
   recognise  record it in the trust registry (test deployments only), signed by CERTNET_ACCREDITOR_KEY_FILE: a school
-             for diplomas, a product organisation for its own stage's type only (<product event vct>/cong-doan/<stage>)
+             for diplomas, a product organisation for its own stage's type only (<product event vct>/cong-doan/<stage>),
+             the verifier for the verifier role only (${VERIFIER_ROLE_TYPE})
   (none)     both
   <org>      only this organisation, one of: ${DID_ORGS.join(', ')} (default: all)
+  status-list <org> [<n>]
+             create the status list identra-<org>-<n> (default n 1, maxIndex ${STATUS_LIST_ENTRIES}) of a DID issuer on CertNet,
+             signed by its account key, and read it back owned by that account; one of: ${DID_ISSUERS.join(', ')}
 Environment: IDENTRA_KEYS_DIR, CERTNET_GATEWAY_URL, CERTNET_NETWORK, CERTNET_GATEWAY_LOCAL_URL (not in production),
   CERTNET_CHAIN_ID (required to sign: the only chain id signed for),
   CERTNET_ACCREDITOR_KEY_FILE (recognise, when the record is to be written).
@@ -485,9 +549,10 @@ Key files (mode 600, never printed): orgs/<org>/did.key.pem (P-256, the DID's ke
 Only messages in protobuf-Any JSON form { typeUrl, value: base64 } are signed: contract 0.2.0 does not define
   \`messages\` and CertNet's protobuf message definitions are not in its package; any other form stops, nothing signed.
 Only what was asked for is signed, anything else stops (exit 2), nothing signed: chainId = CERTNET_CHAIN_ID; exactly one
-  message, typeUrl /<lowercase package with a segment exactly "certnet">.MsgCreateDid (did) or .MsgRegisterIssuer
-  (recognise), its bytes holding the DID, signer address and key x/y (did) or the issuer DID, display name and
-  type recognised (recognise) and naming no other did:certnet DID; gas <= ${MAX_GAS}
+  message, typeUrl /<lowercase package with a segment exactly "certnet">.MsgCreateDid (did), .MsgRegisterIssuer
+  (recognise) or .MsgCreateStatusList (status-list), its bytes holding the DID, signer address and key x/y (did), the
+  issuer DID, display name and type recognised (recognise), or the signer address and list id (status-list), and
+  naming no other did:certnet DID; gas <= ${MAX_GAS}
   and at most one fee coin of amount <= ${MAX_FEE_AMOUNT} (deliberate caps in certnet-signer.ts).`;
 
 async function main(): Promise<void> {
@@ -496,8 +561,11 @@ async function main(): Promise<void> {
 
   if (step === 'help' && process.argv.length === 3) return void console.log(HELP);
   const only = process.argv[3];
+  const listNumber = step === 'status-list' ? (process.argv[4] ?? '1') : undefined;
 
-  if (!['all', 'did', 'recognise'].includes(step) || process.argv.length > 4 || (only !== undefined && !DID_ORGS.includes(only))) throw new Stop(HELP, 1);
+  if (step === 'status-list') {
+    if (only === undefined || !DID_ISSUERS.includes(only) || process.argv.length > 5 || !/^[1-9][0-9]{0,8}$/.test(listNumber!)) throw new Stop(HELP, 1);
+  } else if (!['all', 'did', 'recognise'].includes(step) || process.argv.length > 4 || (only !== undefined && !DID_ORGS.includes(only))) throw new Stop(HELP, 1);
   if (!keysDir || !isAbsolute(keysDir)) throw new Stop('set IDENTRA_KEYS_DIR (an absolute path)', 1);
 
   let certnet: CertNetConfig | null;
@@ -523,10 +591,18 @@ async function main(): Promise<void> {
     production: process.env.NODE_ENV === 'production' || process.env.IDENTRA_DEPLOYMENT === 'production'
   };
 
+  if (step === 'status-list') return statusList(ctx, only!, Number(listNumber));
+
   for (const issuer of HOSTED_ISSUERS) {
     if (issuer.identification !== 'did' || (only !== undefined && issuer.name !== only)) continue;
-    if (step !== 'recognise') await registerDid(ctx, issuer.name);
+    if (step !== 'recognise') await registerDid(ctx, issuer.name, 'assertionMethod');
     if (step !== 'did') await recognise(ctx, issuer.name, issuer.display.vi, recognitionOf(issuer));
+  }
+
+  for (const verifier of DID_VERIFIERS) {
+    if (only !== undefined && verifier.name !== only) continue;
+    if (step !== 'recognise') await registerDid(ctx, verifier.name, 'authentication');
+    if (step !== 'did') await recognise(ctx, verifier.name, verifier.display!.vi, recognitionOf('verifier'));
   }
 }
 

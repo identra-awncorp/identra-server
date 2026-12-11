@@ -139,7 +139,7 @@ describe('the gateway fetch: what reaches the gateway', () => {
     assert.equal(connections, before);
   });
 
-  it('the read-only instance (the server\'s) sends only GET of /v1/dids/<did> and /v1/trust-registry/issuers/<did>', async () => {
+  it('the read-only instance (the server\'s) sends only GET of /v1/dids/<did>, /v1/trust-registry/issuers/<did> and /v1/credential-statuses/<id>', async () => {
     const before = connections;
     const count = seen.length;
 
@@ -155,17 +155,27 @@ describe('the gateway fetch: what reaches the gateway', () => {
       [`${GATEWAY}/v1/trust-registry/issuers/${did}`, 'DELETE'],
       [`${GATEWAY}/v1/trust-registry/issuers/${did}/reject`, 'GET'],
       [`${GATEWAY}/v1/trust-registry/pending-requests`, 'GET'],
-      [`${GATEWAY}/v1/credential-statuses/1`, 'GET'],
+      [`${GATEWAY}/v1/credential-statuses`, 'POST'],
+      [`${GATEWAY}/v1/credential-statuses/1`, 'POST'],
+      [`${GATEWAY}/v1/credential-statuses/1/entries`, 'PUT'],
+      [`${GATEWAY}/v1/credential-statuses/1/entries`, 'GET'],
+      [`${GATEWAY}/v1/credential-statuses/check`, 'POST'],
+      [`${GATEWAY}/v1/credential-statuses`, 'GET'],
       [`${GATEWAY}/v1/ok`, 'GET']
     ] as const) {
-      await assert.rejects(readOnlyFetch(url, { method }), /only reads DIDs and trust records/, `${method} ${url}`);
+      await assert.rejects(readOnlyFetch(url, { method }), /only reads DIDs, trust records and status lists/, `${method} ${url}`);
     }
 
     assert.equal(connections, before);
 
     await readOnlyFetch(`${GATEWAY}/v1/dids/${did}`);
     await readOnlyFetch(`${GATEWAY}/v1/trust-registry/issuers/${did}?vcType=${encodeURIComponent('urn:eudi:diploma:1')}`, { method: 'GET' });
-    assert.deepEqual(seen.slice(count), [`/certnet/v1/dids/${did}`, `/certnet/v1/trust-registry/issuers/${did}?vcType=urn%3Aeudi%3Adiploma%3A1`]);
+    await readOnlyFetch(`${GATEWAY}/v1/credential-statuses/identra-truong-mau-certnet-1`);
+    assert.deepEqual(seen.slice(count), [
+      `/certnet/v1/dids/${did}`,
+      `/certnet/v1/trust-registry/issuers/${did}?vcType=urn%3Aeudi%3Adiploma%3A1`,
+      '/certnet/v1/credential-statuses/identra-truong-mau-certnet-1'
+    ]);
   });
 
   it('never sends an authorization header over plain http except to loopback', async () => {

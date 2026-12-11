@@ -1,8 +1,10 @@
 // A small stand-in for the CertNet gateway, shaped like contract 0.2.0
 // (docs/certnet/spec-2026-12-03/3-openapi-0.2.0.yaml): GET /v1/dids/{did}, GET
-// /v1/trust-registry/issuers/{did}, and the non-custodial writes POST /v1/dids and POST
-// /v1/trust-registry/issuers (Prepare: an UnsignedTxResponse, nothing changes) + POST
-// /v1/tx/broadcast. Tests only; it is not CertNet and implements nothing beyond what these tests need.
+// /v1/trust-registry/issuers/{did}, GET /v1/credential-statuses/{id} (the whole list), and the
+// non-custodial writes POST /v1/dids, POST /v1/trust-registry/issuers, POST /v1/credential-statuses
+// and PUT /v1/credential-statuses/{id}/entries (Prepare: an UnsignedTxResponse, nothing changes; like
+// the e2e fake, a create of an existing list is 409 ALREADY_EXISTS and an entry change against the
+// chain's rules is refused at Prepare too) + POST /v1/tx/broadcast. Tests only; it is not CertNet and implements nothing beyond what these tests need.
 //
 // Messages are protobuf-Any JSON { typeUrl, value } with visibly stub type URLs and `value` the UTF-8
 // JSON of { signer, ...fields } (CertNet's real encodings are not in its package). A broadcast is
@@ -29,6 +31,8 @@ export interface StubGateway {
   /** DID → the address that created it. */
   controllers: Map<string, string>;
   trust: Map<string, Json>;
+  /** Status lists on CertNet: id → owner, maxIndex (exclusive), written entries. */
+  statusLists: Map<string, { owner: string; maxIndex: number; entries: Map<number, string> }>;
   /** Addresses allowed to write the trust registry. */
   accreditors: Set<string>;
   /** `unavailable`: every request 503; `reset`: the connection is dropped; `trust-unavailable`: trust lookups 503. */
@@ -52,7 +56,13 @@ export interface StubGateway {
 const error = (code: string, message: string) => ({ code, message });
 const SECP256K1_SPKI = Buffer.from('3036301006072a8648ce3d020106052b8104000a032200', 'hex');
 const HALF_N = 0x7fffffffffffffffffffffffffffffff5d576e7357a4501ddfe92f46681b20a0n;
-const TYPE_URL = { createDid: '/stub.certnet.did.v1.MsgCreateDid', registerIssuer: '/stub.certnet.trust.v1.MsgRegisterIssuer' };
+const TYPE_URL = {
+  createDid: '/stub.certnet.did.v1.MsgCreateDid',
+  registerIssuer: '/stub.certnet.trust.v1.MsgRegisterIssuer',
+  createStatusList: '/stub.certnet.credstatus.v1.MsgCreateStatusList',
+  updateStatusEntry: '/stub.certnet.credstatus.v1.MsgUpdateStatusEntry'
+};
+const PURPOSES = ['authentication', 'assertionMethod'];
 
 const addressOf = (key: Buffer) => bech32.encode('certnet', bech32.toWords(createHash('ripemd160').update(createHash('sha256').update(key).digest()).digest()));
 
@@ -114,6 +124,7 @@ export async function startStubGateway(port: number): Promise<StubGateway> {
     dids: new Map(),
     controllers: new Map(),
     trust: new Map(),
+    statusLists: new Map(),
     accreditors: new Set(),
     mode: 'ok',
     readDelay: 0,
@@ -156,6 +167,29 @@ export async function startStubGateway(port: number): Promise<StubGateway> {
     };
 
     return [200, stub.tamperPrepare ? stub.tamperPrepare(answer) : answer];
+  }
+
+  /** A status-list message applied (`dry`: only checked, as at Prepare); the refusal, else null. */
+  function applyStatus(typeUrl: string, signer: string, value: Json, dry = false): [number, unknown] | null {
+    const id = String(value.statusListId);
+
+    if (typeUrl === TYPE_URL.createStatusList) {
+      if (stub.statusLists.has(id)) return [409, error('ALREADY_EXISTS', `status list ${id} already exists`)];
+      if (!dry) stub.statusLists.set(id, { owner: signer, maxIndex: Number(value.maxIndex ?? 1000), entries: new Map() });
+
+      return null;
+    }
+
+    const list = stub.statusLists.get(id);
+    const index = Number(value.index);
+
+    if (!list) return [404, error('STATUS_LIST_NOT_FOUND', `status list ${id} not found`)];
+    if (!Number.isSafeInteger(index) || index < 0 || index >= list.maxIndex) return [422, error('STATUS_INDEX_OUT_OF_RANGE', 'index out of range')];
+    if (list.owner !== signer) return [403, error('UNAUTHORIZED', 'only the owner of the status list may write its entries')];
+    if (list.entries.get(index) === 'revoked' && value.status !== 'revoked') return [409, error('STATUS_ALREADY_REVOKED', 'revoked is final')];
+    if (!dry) list.entries.set(index, String(value.status));
+
+    return null;
   }
 
   function broadcast(body: Json | null): [number, unknown] {
@@ -215,14 +249,16 @@ export async function startStubGateway(port: number): Promise<StubGateway> {
         const did = String(value.did);
         const vm = (value.verificationMethods as Json[])[0]!;
         const kid = `${did}#${String(vm.idFragment)}`;
+        // As the contract's default: both relations unless `purposes` says otherwise.
+        const purposes = (vm.purposes as string[] | undefined) ?? PURPOSES;
 
         if (stub.dids.has(did)) return [409, error('DID_ALREADY_EXISTS', 'DID already exists')];
         stub.dids.set(did, {
           '@context': ['https://www.w3.org/ns/did/v1'],
           id: did,
           verificationMethod: [{ id: kid, type: 'JsonWebKey2020', controller: did, publicKeyJwk: vm.publicKeyJwk }],
-          authentication: [],
-          assertionMethod: [kid]
+          authentication: purposes.includes('authentication') ? [kid] : [],
+          assertionMethod: purposes.includes('assertionMethod') ? [kid] : []
         });
         stub.controllers.set(did, signer);
         hidden.set(did, stub.readDelay);
@@ -241,6 +277,10 @@ export async function startStubGateway(port: number): Promise<StubGateway> {
           accreditedBy: signer
         });
         hidden.set(issuerDid, stub.readDelay);
+      } else if (typeUrl === TYPE_URL.createStatusList || typeUrl === TYPE_URL.updateStatusEntry) {
+        const refused = applyStatus(typeUrl, signer, value);
+
+        if (refused) return refused;
       } else return [400, error('TX_REJECTED', 'unknown message type')];
     }
 
@@ -267,6 +307,33 @@ export async function startStubGateway(port: number): Promise<StubGateway> {
 
     if (method === 'POST' && pathname === '/v1/dids') {
       return prepare('createDid', body, { did: body?.did, verificationMethods: body?.verificationMethods });
+    }
+
+    if (parts[2] === 'credential-statuses') {
+      const id = parts[3] ?? '';
+
+      if (method === 'POST' && parts.length === 3) {
+        const { signerAddress, ...payload } = body ?? {};
+        const refused = typeof signerAddress === 'string' ? applyStatus(TYPE_URL.createStatusList, signerAddress, payload, true) : null;
+
+        return refused ?? prepare('createStatusList', body, payload);
+      }
+
+      if (method === 'PUT' && parts.length === 5 && parts[4] === 'entries') {
+        const { signerAddress, ...rest } = body ?? {};
+        const payload = { ...rest, statusListId: id };
+        const refused = typeof signerAddress === 'string' ? applyStatus(TYPE_URL.updateStatusEntry, signerAddress, payload, true) : null;
+
+        return refused ?? prepare('updateStatusEntry', body, payload);
+      }
+
+      if (method === 'GET' && parts.length === 4) {
+        const list = stub.statusLists.get(id);
+
+        if (!list) return [404, error('STATUS_LIST_NOT_FOUND', `status list ${id} not found`)];
+
+        return [200, { statusListId: id, owner: list.owner, maxIndex: list.maxIndex, entries: Object.fromEntries(list.entries), chain: { blockHeight: height } }];
+      }
     }
 
     if (parts[2] === 'trust-registry' && parts[3] === 'issuers') {

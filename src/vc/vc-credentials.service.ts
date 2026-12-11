@@ -6,6 +6,8 @@ import { Prisma, VcCredentialStatus } from '@prisma/client';
 import { apiError, unavailable } from '../common/http-errors';
 import { PrismaService } from '../infrastructure/prisma/prisma.service';
 import { StatusRevokedError, type StatusListService } from '@identra/sdk-server';
+import type { StatusReference } from '@identra/sdk-core';
+import { CERTNET_LIST_ENTRIES, ensureCreateListJob, enqueueSetStatus, latestCertNetStates, listNumberOf, statusListIdOf, type CertNetState } from './certnet-status-queue';
 import { createPrismaStatusListStorage } from './status-storage';
 import { PKI, Pki, STATUS_LIST_SERVICE } from './vc.providers';
 
@@ -35,9 +37,16 @@ interface StatusRecord {
   statusListNumber: number;
   statusIndex: number;
   statusChangedAt: Date;
+  statusSource: 'identra' | 'certnet';
 }
 
-const view = (row: StatusRecord) => ({ id: row.id, status: row.status, updatedAt: row.statusChangedAt.toISOString() });
+/** `certnet`: for a credential whose status lives on CertNet, where its latest write there stands. */
+const view = (row: StatusRecord, certnet?: CertNetState) => ({
+  id: row.id,
+  status: row.status,
+  updatedAt: row.statusChangedAt.toISOString(),
+  ...(certnet ? { certnet } : {})
+});
 
 /** What the issuer remembers about the credentials it issued (no claims, ADR-0014 §4). */
 @Injectable()
@@ -54,6 +63,38 @@ export class VcCredentialsService {
    * `status` into the credential it signs. An entry reserved for a row that then fails to insert
    * stays reserved and unused (value 0), which is harmless.
    */
+  /** Whether new credentials of `issuerName` get their status on CertNet (a DID issuer, CERTNET_STATUS_LISTS on). */
+  onCertNet(issuerName: string): boolean {
+    return this.pki.certnetStatusLists && this.pki.issuers.some((i) => i.name === issuerName && i.identification === 'did');
+  }
+
+  /**
+   * A fresh status entry for a new credential of `issuerName`. On CertNet: an index below
+   * CERTNET_LIST_ENTRIES of this server's list n (its ledger), named `identra-<issuer>-<n>`, whose
+   * creation on CertNet is queued (idempotent). Otherwise this server's list, as before.
+   */
+  async allocateStatus(issuerName: string): Promise<StatusReference & { n: number }> {
+    if (!this.onCertNet(issuerName)) {
+      const { uri, n, idx } = await this.statusLists.allocate(issuerName);
+
+      return { uri, n, idx };
+    }
+
+    const { n, idx } = await this.statusLists.allocate(issuerName, { entries: CERTNET_LIST_ENTRIES });
+
+    await ensureCreateListJob(this.prisma, issuerName, n);
+
+    return { statusListId: statusListIdOf(issuerName, n), n, idx };
+  }
+
+  /** The states of the latest CertNet writes of these rows of `issuerName` (rows on CertNet only), by row id. */
+  async certnetStates(issuerName: string, rows: ReadonlyArray<{ id: string; statusSource: string; statusListNumber: number; statusIndex: number }>) {
+    const onCertNet = rows.filter((r) => r.statusSource === 'certnet');
+    const states = await latestCertNetStates(this.prisma, issuerName, onCertNet.map((r) => ({ listNumber: r.statusListNumber, idx: r.statusIndex })));
+
+    return new Map(onCertNet.map((r) => [r.id, states.get(`${r.statusListNumber}/${r.statusIndex}`) ?? null]));
+  }
+
   async register(input: { issuerName: string; vct: string; subjectRef: string; cnfThumbprint: string }) {
     const { uri, n, idx } = await this.statusLists.allocate(input.issuerName);
     const row = await this.prisma.vcIssuedCredential.create({
@@ -73,7 +114,9 @@ export class VcCredentialsService {
     vct: string;
     offerId: string;
     subjectRef: string;
-    statusUri: string;
+    /** Exactly one: this server's list URL, or the id of the list on CertNet (`identra-<issuer>-<n>`). */
+    statusUri?: string;
+    statusListId?: string;
     statusIdx: number;
     cnfThumbprint: string;
     issuedAt: Date;
@@ -81,8 +124,11 @@ export class VcCredentialsService {
     portalSessionHash?: string | null;
   }): Promise<{ credentialId: string }> {
     const prefix = this.statusLists.uri(input.issuerName, 1).replace(/1$/, '');
+    const certnet = input.statusListId !== undefined;
+    const listNumber = certnet ? listNumberOf(input.issuerName, input.statusListId) : input.statusUri?.startsWith(prefix) ? Number(input.statusUri.slice(prefix.length)) : null;
 
-    if (!input.statusUri.startsWith(prefix)) throw new Error('the status entry belongs to another issuer');
+    if ((input.statusUri === undefined) === (input.statusListId === undefined)) throw new Error('exactly one of statusUri and statusListId is required');
+    if (listNumber === null || !Number.isSafeInteger(listNumber)) throw new Error('the status entry belongs to another issuer');
 
     const data = {
       id: randomBytes(16).toString('base64url'),
@@ -90,8 +136,9 @@ export class VcCredentialsService {
       vct: input.vct,
       offerId: input.offerId,
       subjectRef: input.subjectRef,
-      statusListNumber: Number(input.statusUri.slice(prefix.length)),
+      statusListNumber: listNumber,
       statusIndex: input.statusIdx,
+      statusSource: certnet ? ('certnet' as const) : ('identra' as const),
       cnfThumbprint: input.cnfThumbprint,
       portalSessionHash: input.portalSessionHash ?? null,
       issuedAt: input.issuedAt,
@@ -167,7 +214,7 @@ export class VcCredentialsService {
         await tx.$executeRawUnsafe(`SET LOCAL lock_timeout = '${LOCK_TIMEOUT_MS}ms'`);
 
         const [row] = await tx.$queryRawUnsafe<StatusRecord[]>(
-          `SELECT "id", "status"::text AS "status", "statusListNumber", "statusIndex", "statusChangedAt"
+          `SELECT "id", "status"::text AS "status", "statusListNumber", "statusIndex", "statusChangedAt", "statusSource"::text AS "statusSource"
            FROM ${table} WHERE "id" = $1 AND "issuerName" = $2 FOR UPDATE`,
           id,
           issuerName
@@ -186,6 +233,9 @@ export class VcCredentialsService {
         await this.hooks?.insideStatusChange?.(status);
 
         const write = async (next: VcCredentialStatus): Promise<StatusRecord> => {
+          // On CertNet: the write there is queued in THIS transaction (a rollback leaves no job, a commit
+          // always one), also when the row already says it (it may still be missing there).
+          if (row.statusSource === 'certnet') await enqueueSetStatus(tx, issuerName, row.statusListNumber, row.statusIndex, next);
           if (row.status === next) return row;
 
           const changedAt = new Date();
@@ -220,7 +270,10 @@ export class VcCredentialsService {
     );
 
     if (revokedInList) throw apiError(409, 'CONFLICT', 'The credential is revoked; revocation is final.');
+    if (updated.statusSource !== 'certnet') return view(updated);
 
-    return view(updated);
+    const states = await latestCertNetStates(this.prisma, issuerName, [{ listNumber: updated.statusListNumber, idx: updated.statusIndex }]);
+
+    return view(updated, states.get(`${updated.statusListNumber}/${updated.statusIndex}`) ?? 'pending');
   }
 }

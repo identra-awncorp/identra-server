@@ -1,7 +1,9 @@
-// The CertNet transaction signer of certnet:register (src/scripts/certnet-signer.ts, ADR-0020
-// decision 14): address derivation, known-answer transactions, the refusals, and that only the
-// script imports it and its libraries.
+// The CertNet transaction signer of certnet:register and the status queue (src/scripts/certnet-signer.ts,
+// ADR-0020 decision 14 and addendum 2026-12-12): address derivation, known-answer transactions, the
+// refusals, the status-list intents with `fields`, and that only the script and the status queue
+// import it and its libraries (the API process loads them only when CERTNET_STATUS_LISTS is on).
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import { readdirSync, readFileSync } from 'node:fs';
 import { join, relative } from 'node:path';
 import { describe, it } from 'node:test';
@@ -263,16 +265,85 @@ describe('certnet:register signer: transactions', () => {
   });
 });
 
+describe('signer: the status-list intents (ADR-0020 addendum 2026-12-12)', () => {
+  const ID = 'identra-truong-mau-certnet-1';
+  const statusValue = (o: object) => Buffer.from(JSON.stringify({ signer: LOCALNET_TEST_ADDRESS, statusListId: ID, ...o })).toString('base64');
+  const CREATE = '/fake.certnet.credstatus.v1.MsgCreateStatusList';
+  const UPDATE = '/fake.certnet.credstatus.v1.MsgUpdateStatusEntry';
+  const create: SignIntent = { chainId: 'certnet-fake-local', message: 'MsgCreateStatusList', contains: [LOCALNET_TEST_ADDRESS, ID], fields: { status_list_id: ID } };
+  const update: SignIntent = { chainId: 'certnet-fake-local', message: 'MsgUpdateStatusEntry', contains: [LOCALNET_TEST_ADDRESS, ID], fields: { status_list_id: ID, index: '7', status: 'revoked' } };
+  const signed = /^[A-Za-z0-9+/]+=*$/;
+
+  it('the protobuf-Any form is signed when its bytes hold the signer and the list id (fields apply to the @type form only)', () => {
+    assert.match(account().signTx(unsigned({ messages: [any(CREATE, statusValue({ maxIndex: 1000 }))] }), create), signed);
+    assert.match(account().signTx(unsigned({ messages: [any(UPDATE, statusValue({ index: 7, status: 'revoked' }))] }), update), signed);
+
+    refuses(unsigned({ messages: [any(CREATE, statusValue({ statusListId: 'identra-truong-mau-certnet-2' }))] }), create, /does not contain identra-truong-mau-certnet-1$/, 'another list');
+    refuses(unsigned({ messages: [any(CREATE, Buffer.from(JSON.stringify({ statusListId: ID })).toString('base64'))] }), create, /does not contain certnet19rl4/, 'without the signer');
+    refuses(unsigned({ chainId: 'certnet-mainnet-1', messages: [any(CREATE, statusValue({}))] }), create, /is not the configured CERTNET_CHAIN_ID/, 'another chain');
+    refuses(unsigned({ messages: [any(UPDATE, statusValue({ index: 7, status: 'revoked' }))] }), create, /is not CertNet's MsgCreateStatusList/, 'an update for a create');
+    refuses(unsigned({ messages: [any(CREATE, statusValue({}))] }), update, /is not CertNet's MsgUpdateStatusEntry/, 'a create for an update');
+    refuses(unsigned({ messages: [any(UPDATE, statusValue({ index: 7, status: 'revoked' })), any('/cosmos.bank.v1beta1.MsgSend')] }), update, /2 messages; exactly one \(MsgUpdateStatusEntry\)/, 'an extra message');
+  });
+
+  it('their @type form is refused, naming the gap: field numbers unknown until `certnetd tx encode`', () => {
+    for (const [m, intent] of [
+      [{ '@type': '/certnet.credstatus.v1.MsgCreateStatusList', creator: LOCALNET_TEST_ADDRESS, status_list_id: ID }, create],
+      [{ '@type': '/certnet.credstatus.v1.MsgUpdateStatusEntry', creator: LOCALNET_TEST_ADDRESS, status_list_id: ID, index: '7', status: 'revoked' }, update]
+    ] as const) {
+      const name = intent.message;
+
+      refuses(
+        unsigned({ messages: [m] }),
+        intent,
+        new RegExp(`is ${name} in @type JSON form, which this signer cannot encode yet: the protobuf field numbers of ${name} are not known \\(they need \`certnetd tx encode\` on the CertNet chain\\)`),
+        m['@type']
+      );
+    }
+  });
+
+  it('`fields`: a message in @type form must hold each named field with exactly that value, compared before encoding', () => {
+    const did = 'did:certnet:local:cc';
+    const m = { '@type': '/certnet.did.v1.MsgCreateDid', creator: LOCALNET_TEST_ADDRESS, did, key_fragment: 'key-1', jwk_kty: 'EC', jwk_crv: 'P-256', jwk_x: 'x', jwk_y: 'y' };
+    const intent: SignIntent = { chainId: 'certnet-fake-local', message: 'MsgCreateDid', contains: [did, LOCALNET_TEST_ADDRESS], fields: { did, key_fragment: 'key-1' } };
+
+    assert.match(account().signTx(unsigned({ messages: [m] }), intent), signed);
+    refuses(unsigned({ messages: [{ ...m, did: 'did:certnet:local:dd' }] }), { ...intent, contains: [] }, /messages\[0\]\.did is not "did:certnet:local:cc"/, 'another value');
+    refuses(unsigned({ messages: [{ ...m, key_fragment: 'key-2' }] }), intent, /messages\[0\]\.key_fragment is not "key-1"/, 'another fragment');
+    refuses(unsigned({ messages: [m] }), { ...intent, fields: { ...intent.fields, status: 'revoked' } }, /messages\[0\]\.status is not "revoked"/, 'a named field it does not have');
+    // `contains` still applies to the encoded bytes of the @type form.
+    refuses(unsigned({ messages: [m] }), { ...intent, contains: ['identra-x-1'] }, /does not contain identra-x-1/, 'contains on @type');
+  });
+});
+
 describe('certnet:register signer: who loads it', () => {
   const src = join(__dirname, '../../src');
   const files = (dir: string): string[] => readdirSync(dir, { withFileTypes: true }).flatMap((e) => (e.isDirectory() ? files(join(dir, e.name)) : e.name.endsWith('.ts') ? [join(dir, e.name)] : []));
+  const imports = (file: string) => [...readFileSync(file, 'utf8').matchAll(/from '([^']+)'|require\('([^']+)'\)|import\('([^']+)'\)/g)].map((m) => m[1] ?? m[2] ?? m[3]!);
+  const by = (test: (spec: string, file: string) => boolean) => files(src).filter((f) => imports(f).some((s) => test(s, f))).map((f) => relative(src, f)).sort();
 
-  it('only the signer imports @noble/* and @scure/*, only certnet-register imports the signer, and nothing outside src/scripts imports a script', () => {
-    const imports = (file: string) => [...readFileSync(file, 'utf8').matchAll(/from '([^']+)'|require\('([^']+)'\)|import\('([^']+)'\)/g)].map((m) => m[1] ?? m[2] ?? m[3]!);
-    const by = (test: (spec: string, file: string) => boolean) => files(src).filter((f) => imports(f).some((s) => test(s, f))).map((f) => relative(src, f)).sort();
-
+  it('only the signer imports @noble/* and @scure/*, only certnet-register and the status queue import the signer, and no other module outside src/scripts imports a script', () => {
     assert.deepEqual(by((s) => /^@(noble|scure)\//.test(s)), ['scripts/certnet-signer.ts']);
-    assert.deepEqual(by((s) => /certnet-signer$/.test(s)), ['scripts/certnet-register.ts']);
-    assert.deepEqual(by((s, f) => /(^|\/)scripts\//.test(s) && !relative(src, f).startsWith('scripts/')), []);
+    assert.deepEqual(by((s) => /certnet-signer$/.test(s)), ['scripts/certnet-register.ts', 'vc/certnet-status-queue.ts']);
+    assert.deepEqual(by((s, f) => /(^|\/)scripts\//.test(s) && !relative(src, f).startsWith('scripts/')), ['vc/certnet-status-queue.ts']);
+
+    // The queue loads it lazily: a type-only import and require() at first use, never a value import.
+    const queue = readFileSync(join(src, 'vc/certnet-status-queue.ts'), 'utf8');
+
+    assert.deepEqual([...queue.matchAll(/^import (type )?.*from '\.\.\/scripts\/certnet-signer';$/gm)].map((m) => m[1]), ['type ']);
+  });
+
+  it('an API process with CERTNET_STATUS_LISTS off never loads the signer or its libraries', () => {
+    const app = join(__dirname, '../src/app.module.js');
+    const loaded = execFileSync(process.execPath, ['-e', `require(${JSON.stringify(app)}); console.log('LOADED ' + JSON.stringify(Object.keys(require.cache).filter((k) => /certnet-signer|@noble|@scure/.test(k))))`], { encoding: 'utf8', env: { ...process.env } });
+    const line = loaded.split('\n').find((l) => l.startsWith('LOADED '));
+
+    assert.ok(line, loaded);
+    assert.deepEqual(JSON.parse(line.slice('LOADED '.length)), []);
+    // And the signer itself does pull them in (the check above would see them).
+    const signer = join(__dirname, '../src/scripts/certnet-signer.js');
+    const withSigner = execFileSync(process.execPath, ['-e', `require(${JSON.stringify(signer)}); console.log(Object.keys(require.cache).filter((k) => /@noble|@scure/.test(k)).length)`], { encoding: 'utf8' });
+
+    assert.ok(Number(withSigner.trim()) > 0);
   });
 });

@@ -15,18 +15,22 @@
 // stages; SN-2026-100003 three stages, the inspection event revoked; SN-2026-100004 three stages, the
 // stored inspection record changed in one base64url character after signing (still JSON), as an
 // operator did by hand for SN-2026-000004. Idempotent too: stored stages are skipped, the
-// revocation is repeated harmlessly, a record already changed is left as it is.
+// revocation is repeated harmlessly, a record already changed is left as it is. With
+// CERTNET_STATUS_LISTS on, a new DID event's status is on CertNet (certnet_status_list
+// `identra-<org>-<n>`): the run waits until the status queue (running in this process too) has the
+// list on CertNet, since the event is verified, status included, before it is stored.
 import 'reflect-metadata';
 
 import { NestFactory } from '@nestjs/core';
 import { CONG_DOAN, formatProductCode, productEventHash, type CongDoan } from '@identra/sdk-core';
-import { appendProductEvent, type StatusListService } from '@identra/sdk-server';
+import { appendProductEvent } from '@identra/sdk-server';
 
 import { AppModule } from '../app.module';
 import { PrismaService } from '../infrastructure/prisma/prisma.service';
+import { CertNetStatusQueue } from '../vc/certnet-status-queue';
 import { ProductEventsService } from '../vc/products';
 import { VcCredentialsService } from '../vc/vc-credentials.service';
-import { PKI, Pki, STATUS_LIST_SERVICE } from '../vc/vc.providers';
+import { PKI, Pki } from '../vc/vc.providers';
 
 export const DEMO_GTIN = '09520123456788';
 
@@ -119,8 +123,9 @@ async function main(): Promise<void> {
 
   try {
     const products = app.get(ProductEventsService);
-    const statusLists = app.get<StatusListService>(STATUS_LIST_SERVICE);
     const pki = app.get<Pki>(PKI);
+    const credentials = app.get(VcCredentialsService);
+    const queue = app.get(CertNetStatusQueue);
 
     /** Stores the first `count` stages of `serial` that are not stored yet, signed by `orgOf(stage)`. */
     const provision = async (serial: string, count: number, orgOf: (stage: CongDoan) => string) => {
@@ -140,13 +145,17 @@ async function main(): Promise<void> {
 
         if (!signer || !iss) throw new Error(`${org} cannot sign`);
 
-        const { uri, idx } = await statusLists.allocate(org);
+        const { n, ...status } = await credentials.allocateStatus(org);
+
+        if ('statusListId' in status) await queue.waitForList(org, n);
+
         const compact = await appendProductEvent({
           gtin: DEMO_GTIN,
           serial,
           existing,
           iss,
-          status: { uri, idx },
+          // The SDK's AppendProductEventInput still types only { uri, idx }; issueProductEvent takes either form.
+          status: status as { uri: string; idx: number },
           claims: { congDoan, thoiDiem: stage.thoiDiem, diaDiem: stage.diaDiem, moTa: stage.moTa },
           verify: products.verifyOptions(),
           signer,
@@ -164,7 +173,6 @@ async function main(): Promise<void> {
 
     if (pki.dpki) {
       const prisma = app.get(PrismaService);
-      const credentials = app.get(VcCredentialsService);
 
       for (const [didSerial, count, after] of DID_SAMPLES) {
         await provision(didSerial, count, (congDoan) => `${STAGES[congDoan].org}-certnet`);

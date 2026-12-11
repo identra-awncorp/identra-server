@@ -4,6 +4,7 @@ import { ModuleRef } from '@nestjs/core';
 import { BUILD } from '../../build-info';
 import { PrismaService } from '../../infrastructure/prisma/prisma.service';
 import { RedisService } from '../../infrastructure/redis/redis.service';
+import { CertNetStatusQueue } from '../../vc/certnet-status-queue';
 import { TRUST_LIST_MONITOR, TrustListMonitor } from '../../vc/trust-list';
 import { PKI, Pki, STATUS_MONITOR, StatusMonitor } from '../../vc/vc.providers';
 import { VERIFIER_MONITOR, VerifierMonitor } from '../../vc/verifiers';
@@ -58,6 +59,7 @@ export class HealthService {
     let trustList: TrustListMonitor;
     let verifiers: VerifierMonitor;
     let statusLists: StatusMonitor;
+    let certnetQueue: CertNetStatusQueue;
     let pki: Pki;
 
     try {
@@ -65,14 +67,22 @@ export class HealthService {
       trustList = this.moduleRef.get<TrustListMonitor>(TRUST_LIST_MONITOR, { strict: false });
       verifiers = this.moduleRef.get<VerifierMonitor>(VERIFIER_MONITOR, { strict: false });
       statusLists = this.moduleRef.get<StatusMonitor>(STATUS_MONITOR, { strict: false });
+      certnetQueue = this.moduleRef.get(CertNetStatusQueue, { strict: false });
     } catch {
       return null;
     }
 
     const down = () => 'down' as const;
-    const [t, s, v] = await Promise.all([trustList.check(), statusLists.check().catch(down), verifiers.check().catch(down)]);
+    const [t, s, v, c] = await Promise.all([
+      trustList.check(),
+      statusLists.check().catch(down),
+      verifiers.check().catch(down),
+      certnetQueue.enabled ? certnetQueue.check().catch(down) : null
+    ]);
 
-    return { trustList: { status: t }, statusLists: { status: s }, verifier: { status: v }, ...this.dpki(pki) };
+    // `certnetStatus` only with CERTNET_STATUS_LISTS on: `down` when a write to CertNet failed for good
+    // or has waited more than 10 minutes (the gateway is not asked here).
+    return { trustList: { status: t }, statusLists: { status: s }, verifier: { status: v }, ...this.dpki(pki), ...(c ? { certnetStatus: { status: c } } : {}) };
   }
 
   /**

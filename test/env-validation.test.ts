@@ -338,3 +338,38 @@ describe('CertNet (DPKI) configuration, ADR-0020', () => {
     assert.deepEqual(validateEnv({ ...dev, ...on, IDENTRA_ORG_API_KEY_HASHES: keys }).IDENTRA_ORG_API_KEY_HASHES, [{ org: 'truong-mau-certnet', hash: 'd'.repeat(64) }]);
   });
 });
+
+describe('CertNet status lists (CERTNET_STATUS_LISTS, ADR-0020 addendum 2026-12-12)', () => {
+  const dev = { DATABASE_URL: 'postgresql://u:p@localhost:5432/identra', REDIS_URL: 'redis://localhost:6379' };
+  const dpki = { CERTNET_GATEWAY_URL: 'https://gateway.certnet.example', CERTNET_NETWORK: 'testnet' };
+
+  it('unset (or empty): off, the poll period at its default', () => {
+    for (const env of [validateEnv({ ...dev, ...dpki }), validateEnv({ ...dev, ...dpki, CERTNET_STATUS_LISTS: '' })]) {
+      assert.deepEqual([env.CERTNET_STATUS_LISTS, env.CERTNET_CHAIN_ID, env.CERTNET_STATUS_POLL_MS], [undefined, undefined, 2000]);
+    }
+  });
+
+  it('on: needs the gateway, the network and the chain id', () => {
+    const env = validateEnv({ ...dev, ...dpki, CERTNET_STATUS_LISTS: 'on', CERTNET_CHAIN_ID: 'certnet-testnet-1', CERTNET_STATUS_POLL_MS: '500' });
+
+    assert.deepEqual([env.CERTNET_STATUS_LISTS, env.CERTNET_CHAIN_ID, env.CERTNET_STATUS_POLL_MS], ['on', 'certnet-testnet-1', 500]);
+    assert.equal(validateEnv({ ...productionEnv, ...dpki, CERTNET_STATUS_LISTS: 'on', CERTNET_CHAIN_ID: 'certnet-testnet-1' }).CERTNET_STATUS_LISTS, 'on');
+    assert.throws(() => validateEnv({ ...dev, CERTNET_STATUS_LISTS: 'on', CERTNET_CHAIN_ID: 'certnet-testnet-1' }), /CERTNET_STATUS_LISTS=on needs CERTNET_GATEWAY_URL and CERTNET_NETWORK/);
+    assert.throws(() => validateEnv({ ...dev, ...dpki, CERTNET_STATUS_LISTS: 'on' }), /CERTNET_STATUS_LISTS=on needs CERTNET_CHAIN_ID/);
+    assert.throws(() => validateEnv({ ...dev, ...dpki, CERTNET_STATUS_LISTS: 'on', CERTNET_CHAIN_ID: '' }), /needs CERTNET_CHAIN_ID/);
+  });
+
+  it('refuses anything but on, a malformed chain id, and a poll period out of range', () => {
+    for (const value of ['off', 'true', '1', 'ON', 'yes', ' on']) {
+      assert.throws(() => validateEnv({ ...dev, ...dpki, CERTNET_STATUS_LISTS: value, CERTNET_CHAIN_ID: 'c' }), /CERTNET_STATUS_LISTS must be on or unset/, value);
+    }
+
+    for (const chain of ['certnet testnet', 'x'.repeat(65), 'certnet-é']) {
+      assert.throws(() => validateEnv({ ...dev, ...dpki, CERTNET_STATUS_LISTS: 'on', CERTNET_CHAIN_ID: chain }), /CERTNET_CHAIN_ID must be 1-64 printable ASCII/, chain);
+    }
+
+    for (const ms of ['0', '50', '60001', 'soon']) {
+      assert.throws(() => validateEnv({ ...dev, ...dpki, CERTNET_STATUS_POLL_MS: ms }), /CERTNET_STATUS_POLL_MS/, ms);
+    }
+  });
+});

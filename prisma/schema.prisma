@@ -430,6 +430,9 @@ model VcIssuedCredential {
   // session lists the credential and may revoke it (docs/vc-api.md §5).
   portalSessionHash String?
   status           VcCredentialStatus @default(valid)
+  // Where the credential's status lives: this server's list, or CertNet (`identra-<org>-<n>`, the
+  // same list number and index; this server's list stays its ledger). ADR-0020 addendum 2026-12-12.
+  statusSource     VcStatusSource     @default(identra)
   issuedAt         DateTime           @default(now())
   statusChangedAt  DateTime           @default(now())
 
@@ -471,9 +474,52 @@ model ProductEvent {
   statusListNumber Int
   statusIndex      Int
   status           VcCredentialStatus @default(valid)
+  statusSource     VcStatusSource     @default(identra)
   statusChangedAt  DateTime           @default(now())
   createdAt        DateTime           @default(now())
 
   @@unique([gtin, serial, seq])
   @@unique([issuerName, statusListNumber, statusIndex])
+}
+
+enum VcStatusSource {
+  identra
+  certnet
+}
+
+enum CertNetStatusJobKind {
+  create_list
+  set_status
+}
+
+enum CertNetStatusJobState {
+  pending
+  confirmed
+  failed
+}
+
+// The writes to CertNet's status lists (x/credstatus) of the hosted DID issuers, done in order by one
+// in-process worker (src/vc/certnet-status-queue.ts, ADR-0016: one process). A set_status job is
+// inserted in the transaction of the status change itself, so a committed change always has one.
+// `lastError` is a short reason only (never key material, never transaction bytes). One create_list
+// per (issuerName, listNumber): a partial unique index of the migration (not expressible here).
+model CertNetStatusJob {
+  id            BigInt                @id @default(autoincrement())
+  kind          CertNetStatusJobKind
+  issuerName    String
+  listNumber    Int
+  // `identra-<issuerName>-<listNumber>`.
+  statusListId  String
+  // set_status only.
+  idx           Int?
+  status        String?
+  state         CertNetStatusJobState @default(pending)
+  attempts      Int                   @default(0)
+  lastError     String?
+  nextAttemptAt DateTime              @default(now())
+  createdAt     DateTime              @default(now())
+  confirmedAt   DateTime?
+
+  @@index([state, nextAttemptAt])
+  @@index([issuerName, listNumber, idx])
 }

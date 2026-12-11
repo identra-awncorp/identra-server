@@ -4,7 +4,7 @@ import { createPresentationVerifier, type PresentationVerifier, type TrustListSe
 
 import { createRedisStateStore } from '../common/state-store';
 import { RedisService } from '../infrastructure/redis/redis.service';
-import { HOSTED_VERIFIERS } from './hosted-issuers';
+import { hostedVerifiers } from './hosted-issuers';
 import { DPKI, Dpki, PKI, Pki, STATUS_CHECKER, TRUST_LIST_SERVICE, TRUST_REGISTRY } from './vc.providers';
 import type { createSignedTrustListRegistry } from '@identra/sdk-core';
 
@@ -38,6 +38,8 @@ export interface HostedVerifiers extends VerifierMonitor {
    * most every VERIFIER_RETRY_MS.
    */
   available(name: string): Promise<PresentationVerifier | null>;
+  /** Whether `name` is hosted in this configuration (a DID verifier only with DPKI). */
+  hosts(name: string): boolean;
   /**
    * Every verifier built so far, also one no longer listed: requests, responses and results of
    * its open sessions stay readable (their state lives in Redis, keyed by client_id).
@@ -73,21 +75,28 @@ export function createHostedVerifiers(deps: {
   const statusChecker = dpki?.statusChecker ?? deps.statusChecker;
   const didPath = dpki ? { dpki: { resolver: dpki.resolver, trustRegistry: dpki.trustRegistry } } : {};
   const store = createRedisStateStore(deps.redis.getClient(), VERIFIER_STATE_NAMESPACE);
-  const slots = new Map<string, Slot>(HOSTED_VERIFIERS.map((h) => [h.name, { verifier: null, listed: false, token: null, triedAt: -Infinity }]));
+  const hosted = hostedVerifiers(Boolean(dpki));
+  const slots = new Map<string, Slot>(hosted.map((h) => [h.name, { verifier: null, listed: false, token: null, triedAt: -Infinity }]));
 
   async function build(name: string, slot: Slot, token: string | null): Promise<void> {
-    const hosted = HOSTED_VERIFIERS.find((h) => h.name === name)!;
+    const entry = hosted.find((h) => h.name === name)!;
+    const did = entry.identification === 'did';
     const wasListed = slot.listed;
 
     slot.triedAt = Date.now();
     slot.token = token;
 
     try {
-      if (token === null) throw new Error('no valid trust list is available');
+      // A DID verifier is recognised by the CertNet trust registry, not the trust list (the SDK asks it).
+      if (token === null && !did) throw new Error('no valid trust list is available');
+
+      const signer = did ? await pki.keyStore.didSigner!(name) : await pki.keyStore.signer(name, 'request');
+
+      if (!signer) throw new Error(`orgs/${name}/did.json and did.key.pem are missing`);
 
       slot.verifier = await createPresentationVerifier({
         apiOrigin: pki.baseUrl,
-        signer: await pki.keyStore.signer(name, 'request'),
+        signer,
         verification: {
           verifier: pki.verifier,
           hasher: pki.hasher,
@@ -100,7 +109,7 @@ export function createHostedVerifiers(deps: {
         random: pki.random,
         clock,
         store,
-        scenarios: hosted.scenarios
+        scenarios: entry.scenarios
       });
       slot.listed = true;
       if (!wasListed) logger.log(`Verifier ${name} is ready`);
@@ -118,7 +127,9 @@ export function createHostedVerifiers(deps: {
 
     // Reading the token re-signs the trust list when its source changed (cheap otherwise).
     const token = await trustList.token().catch(() => null);
-    const stale = token !== slot.token || (!slot.listed && Date.now() - slot.triedAt >= VERIFIER_RETRY_MS);
+    // A DID verifier does not depend on the trust list: built again only while not recognised.
+    const did = hosted.find((h) => h.name === name)!.identification === 'did';
+    const stale = (!did && token !== slot.token) || (!slot.listed && Date.now() - slot.triedAt >= VERIFIER_RETRY_MS);
 
     if (stale) {
       slot.building ??= build(name, slot, token).finally(() => (slot.building = undefined));
@@ -130,6 +141,7 @@ export function createHostedVerifiers(deps: {
 
   return {
     available,
+    hosts: (name) => slots.has(name),
     built: () => [...slots.values()].flatMap((slot) => (slot.verifier ? [slot.verifier] : [])),
     notListed(name) {
       const slot = slots.get(name);
@@ -140,7 +152,12 @@ export function createHostedVerifiers(deps: {
       }
     },
     async check() {
-      const states = await Promise.all([...slots.keys()].map(async (name) => (await available(name)) !== null));
+      // A DID verifier is only read here (building it asks CertNet; health never does): session creation retries it.
+      const states = await Promise.all(
+        hosted.map(async ({ name, identification }) =>
+          identification === 'did' ? slots.get(name)!.listed && !pki.unavailable.has(name) : (await available(name)) !== null
+        )
+      );
 
       return states.every(Boolean) ? 'up' : 'down';
     }
@@ -163,7 +180,7 @@ export const verifierProviders: Provider[] = [
     ) => {
       const verifiers = createHostedVerifiers({ pki, clock, trustList, trustRegistry, statusChecker, dpki, redis });
 
-      await verifiers.check();
+      for (const { name } of hostedVerifiers(Boolean(dpki))) await verifiers.available(name);
 
       return verifiers;
     }

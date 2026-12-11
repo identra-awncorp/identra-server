@@ -8,6 +8,7 @@ import { PrismaService } from '../infrastructure/prisma/prisma.service';
 import {
   createCertificateChainValidator,
   createCertNetDidResolver,
+  createCertNetStatusLists,
   createCertNetTrustRegistry,
   createSignedTrustListRegistry,
   createStatusListChecker,
@@ -31,7 +32,8 @@ import {
 import { isDependencyDown } from '../common/http-errors';
 import { CertNetConfig } from '../config/env.validation';
 import { createGatewayFetch } from './gateway-fetch';
-import { HOSTED_VERIFIERS, hostedIssuers, HostedIssuerEntry } from './hosted-issuers';
+import type { CertNetAccount } from './certnet-status-queue';
+import { hostedIssuers, HostedIssuerEntry, hostedVerifiers, isDidIssuer } from './hosted-issuers';
 import { createOwnFetch } from './own-fetch';
 import { createPrismaStatusListStorage } from './status-storage';
 
@@ -50,6 +52,13 @@ export const TRUST_REGISTRY = Symbol('TRUST_REGISTRY');
 export const STATUS_CHECKER = Symbol('STATUS_CHECKER');
 /** The DID trust path of the hosted verifiers (Dpki), null when DPKI is off. */
 export const DPKI = Symbol('DPKI');
+/**
+ * The CertNet account of every hosted DID issuer (CERTNET_STATUS_LISTS on; empty otherwise), injected
+ * only into the status queue (certnet-status-queue.ts) and never exported from VcModule.
+ */
+export const CERTNET_ACCOUNTS = Symbol('CERTNET_ACCOUNTS');
+/** The accounts loadPki read, by the Pki they belong to: never a property of Pki (logged or serialised by mistake). */
+const accountsOf = new WeakMap<Pki, ReadonlyMap<string, CertNetAccount>>();
 
 /** Everything verification and signing need, built once at startup from IDENTRA_KEYS_DIR. */
 export interface Pki {
@@ -67,6 +76,11 @@ export interface Pki {
   /** CERTNET_* (env.validation.ts certnetConfig); null: DPKI is off. */
   dpki: CertNetConfig | null;
   /**
+   * CERTNET_STATUS_LISTS=on (with DPKI): the DID issuers' new credentials point at status lists on
+   * CertNet (`identra-<org>-<n>`), written by the status queue with each issuer's account key.
+   */
+  certnetStatusLists: boolean;
+  /**
    * Hosted organisations that cannot sign for one of their purposes (key or certificate missing
    * or invalid), with the failed purposes. Empty in production, which refuses to start instead;
    * elsewhere these organisations' routes answer 503 and health says `down`.
@@ -76,28 +90,29 @@ export interface Pki {
 
 const logger = new Logger('Pki');
 
-type Purpose = 'vc' | 'status' | 'request' | 'did';
+type Purpose = 'vc' | 'status' | 'request' | 'did' | 'certnet-account';
 type Required = { org: string; purposes: Purpose[]; vcFile?: 'vc' | 'vc-product' };
 
 /**
  * What every hosted organisation must be able to sign with: X.509 issuers `vc` (an OpenID4VCI
  * issuer from `vc.*`, a product issuer from `vc-product.*`) and `status`, a DID issuer its DID key
- * (`did`, for credentials and lists), verifiers `request`.
+ * (`did`, for credentials and lists) and, with status lists on CertNet, its CertNet account key
+ * (`certnet-account`), X.509 verifiers `request`, a DID verifier its DID key.
  */
-const required = (issuers: readonly HostedIssuerEntry[]): Required[] => [
+const required = (issuers: readonly HostedIssuerEntry[], dpki: boolean, certnetStatusLists: boolean): Required[] => [
   ...issuers.map((i): Required =>
     i.identification === 'did'
-      ? { org: i.name, purposes: ['did'] }
+      ? { org: i.name, purposes: certnetStatusLists ? ['did', 'certnet-account'] : ['did'] }
       : { org: i.name, purposes: ['vc', 'status'], vcFile: i.kind === 'openid4vci' ? 'vc' : 'vc-product' }
   ),
-  ...HOSTED_VERIFIERS.map((v): Required => ({ org: v.name, purposes: ['request'] }))
+  ...hostedVerifiers(dpki).map((v): Required => ({ org: v.name, purposes: v.identification === 'did' ? ['did'] : ['request'] }))
 ];
 
 /** A DID issuer's signer: its files must exist and name a DID of the configured network. */
 async function checkDidSigner(keyStore: IssuerKeyStore, org: string, network: CertNetConfig['network'] | undefined): Promise<void> {
   const signer = await keyStore.didSigner?.(org);
 
-  if (!signer) throw new Error(`a DID issuer signs with orgs/${org}/did.json and did.key.pem, which are missing (npm run certnet:register)`);
+  if (!signer) throw new Error(`a DID ${isDidIssuer(org) ? 'issuer' : 'verifier'} signs with orgs/${org}/did.json and did.key.pem, which are missing (npm run certnet:register)`);
   if (!isCertNetDid(splitDidUrl(signer.kid)?.did, network)) {
     throw new Error(`orgs/${org}/did.json names a DID of another network than CERTNET_NETWORK`);
   }
@@ -108,13 +123,24 @@ async function checkDidSigner(keyStore: IssuerKeyStore, org: string, network: Ce
  * chain for its profile and that the key matches it). Returns the organisations that cannot sign,
  * each with the failed purposes and the SDK's reason (file names and codes, never key content).
  */
-async function checkHostedOrganisations(dir: string, keyStore: IssuerKeyStore, list: Required[], dpki: CertNetConfig | null): Promise<Map<string, string>> {
+async function checkHostedOrganisations(
+  dir: string,
+  keyStore: IssuerKeyStore,
+  list: Required[],
+  dpki: CertNetConfig | null,
+  accountProblems: ReadonlyMap<string, string>
+): Promise<Map<string, string>> {
   const unavailable = new Map<string, string>();
 
   for (const { org, purposes, vcFile } of list) {
     const failed: string[] = [];
 
     for (const purpose of purposes) {
+      if (purpose === 'certnet-account') {
+        if (accountProblems.has(org)) failed.push(`${purpose}: ${accountProblems.get(org)}`);
+        continue;
+      }
+
       try {
         if (purpose === 'vc' && vcFile && !existsSync(join(dir, 'orgs', org, `${vcFile}.key.pem`))) {
           throw new Error(`a ${vcFile === 'vc' ? 'credential' : 'product'} issuer signs with orgs/${org}/${vcFile}.key.pem, which is missing`);
@@ -167,8 +193,12 @@ async function loadPki(config: ConfigService, clock: Clock): Promise<Pki> {
   const localUrl = config.get<string>('CERTNET_GATEWAY_LOCAL_URL');
   // Validated together by validateEnv (certnetConfig).
   const dpki: CertNetConfig | null = gatewayUrl && network ? { gatewayUrl, network, ...(localUrl ? { localUrl } : {}) } : null;
+  // Validated by validateEnv: `on` only with DPKI and CERTNET_CHAIN_ID.
+  const certnetStatusLists = dpki !== null && config.get<string>('CERTNET_STATUS_LISTS') === 'on';
   const issuers = hostedIssuers(dpki !== null);
-  const list = required(issuers);
+  const list = required(issuers, dpki !== null, certnetStatusLists);
+  let accounts: ReadonlyMap<string, CertNetAccount> = new Map();
+  let accountProblems: ReadonlyMap<string, string> = new Map();
   let unavailable: Map<string, string>;
   let keyStore: IssuerKeyStore;
   let trustedRoots: Uint8Array[];
@@ -180,7 +210,15 @@ async function loadPki(config: ConfigService, clock: Clock): Promise<Pki> {
     trustedRoots = keyStore.trustedRoots();
 
     await keyStore.trustListSigner();
-    unavailable = await checkHostedOrganisations(dir, keyStore, list, dpki);
+
+    if (certnetStatusLists) {
+      // Loaded here, at start-up, only when on: the signer and its libraries stay out of the process otherwise.
+      const { loadCertNetAccounts } = require('./certnet-status-queue') as typeof import('./certnet-status-queue');
+
+      ({ accounts, problems: accountProblems } = await loadCertNetAccounts(dir, issuers.filter((i) => i.identification === 'did').map((i) => i.name)));
+    }
+
+    unavailable = await checkHostedOrganisations(dir, keyStore, list, dpki, accountProblems);
   } catch (error) {
     const reason = error instanceof Error ? error.message : 'unknown error';
 
@@ -196,8 +234,10 @@ async function loadPki(config: ConfigService, clock: Clock): Promise<Pki> {
   for (const problem of problems) logger.error(`Hosted organisation cannot sign, its routes answer 503: ${problem}`);
 
   logger.log(`Loaded the keys of ${list.length - unavailable.size} of ${list.length} hosted organisations and the trust-list signer`);
+  // A count only: never an address beside a key, never key text.
+  if (certnetStatusLists) logger.log(`Status lists on CertNet: ${accounts.size} account keys loaded`);
 
-  return {
+  const pki: Pki = {
     baseUrl,
     issuerUri: (name) => `${baseUrl}/issuers/${name}`,
     keyStore,
@@ -209,8 +249,13 @@ async function loadPki(config: ConfigService, clock: Clock): Promise<Pki> {
     clock,
     issuers,
     dpki,
+    certnetStatusLists,
     unavailable
   };
+
+  accountsOf.set(pki, accounts);
+
+  return pki;
 }
 
 /** How long a reader of a status list may wait (signing can queue behind a writer's lock). */
@@ -311,6 +356,7 @@ export const vcProviders: Provider[] = [
   { provide: CLOCK, useValue: { now: () => new Date() } satisfies Clock },
   { provide: ISSUER_CLOCK, useExisting: CLOCK },
   { provide: PKI, inject: [ConfigService, CLOCK], useFactory: loadPki },
+  { provide: CERTNET_ACCOUNTS, inject: [PKI], useFactory: (pki: Pki) => accountsOf.get(pki) ?? new Map() },
   {
     provide: STATUS_LIST_SERVICE,
     inject: [PKI, PrismaService, STATUS_PROBLEMS],
@@ -400,8 +446,9 @@ export const vcProviders: Provider[] = [
       })
   },
   {
-    // The DID trust path of the hosted verifiers (ADR-0020). Only the resolver and the CertNet trust
-    // registry reach the gateway (createGatewayFetch); status lists are still read through the own
+    // The DID trust path of the hosted verifiers (ADR-0020). The resolver, the CertNet trust registry
+    // and the status lists on CertNet (certnet_status_list, addendum 2026-12-12) reach the gateway
+    // (createGatewayFetch, read-only); Identra-hosted lists (status_list) are still read through the own
     // fetch, never from another host. The product store uses this statusChecker too (ProductEventsService.verifyOptions).
     provide: DPKI,
     inject: [PKI, OWN_FETCH, TRUST_REGISTRY],
@@ -422,7 +469,8 @@ export const vcProviders: Provider[] = [
           trustRegistry,
           clock: pki.clock,
           maxAgeSeconds: 0,
-          didResolver: resolver
+          didResolver: resolver,
+          certnetStatusLists: createCertNetStatusLists({ gatewayUrl, network, fetch })
         })
       };
     }

@@ -35,8 +35,11 @@ async function readCapped(res: Response, max: number): Promise<string> {
   return Buffer.concat(chunks).toString('utf8');
 }
 
-/** The only requests of the read-only fetch: GetDid and LookupIssuer (one path segment each, any query). */
-const READ_PATH = /^\/v1\/(dids|trust-registry\/issuers)\/[^/]+$/;
+/**
+ * The only requests of the read-only fetch: GetDid, LookupIssuer and the whole status list
+ * GetCredentialStatus (one path segment each, any query; the SDK never sends `index`).
+ */
+const READ_PATH = /^\/v1\/(dids|trust-registry\/issuers|credential-statuses)\/[^/]+$/;
 const LOOPBACK = new Set(['127.0.0.1', 'localhost', '[::1]']);
 
 /**
@@ -80,12 +83,12 @@ function gatewayPath(url: string, origin: string, prefix: string): { path: strin
 }
 
 /**
- * HttpFetch of the DID trust path (ADR-0020 §9), given ONLY to the CertNet DID resolver and trust
- * registry (and certnet:register). Reaches only URLs under `gatewayUrl` (anything else is refused
+ * HttpFetch of the DID trust path (ADR-0020 §9), given ONLY to the CertNet DID resolver, trust
+ * registry and status lists (and, with `write`, certnet:register and the status queue). Reaches only URLs under `gatewayUrl` (anything else is refused
  * without opening a socket, see gatewayPath), enforces `timeoutMs` over the whole exchange and
  * `maxBytes` while reading, and never follows a redirect (a 3xx is returned as it is). Read-only
- * unless `write` (certnet:register only): then only `GET` of `/v1/dids/<did>` and
- * `/v1/trust-registry/issuers/<did>`. An `authorization` header never goes over plain http except to
+ * unless `write` (certnet:register and certnet-status-queue.ts only): otherwise only `GET` of
+ * `/v1/dids/<did>`, `/v1/trust-registry/issuers/<did>` and `/v1/credential-statuses/<id>`. An `authorization` header never goes over plain http except to
  * loopback. `localUrl` (development and tests): requests for the gateway origin go there instead;
  * the URLs the SDK builds stay canonical.
  */
@@ -98,7 +101,7 @@ export function createGatewayFetch(options: { gatewayUrl: string; localUrl?: str
     const method = init.method ?? 'GET';
 
     if (target === null) throw new Error('only the configured CertNet gateway is reached');
-    if (!options.write && (method !== 'GET' || !READ_PATH.test(target.path))) throw new Error('this CertNet gateway fetch only reads DIDs and trust records');
+    if (!options.write && (method !== 'GET' || !READ_PATH.test(target.path))) throw new Error('this CertNet gateway fetch only reads DIDs, trust records and status lists');
 
     const sent = new URL(options.localUrl === undefined ? url : options.localUrl + prefix + target.path + target.search);
     const headers = new Headers(init.headers);

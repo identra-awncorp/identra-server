@@ -37,7 +37,9 @@ import { allowAnyOrigin, apiError, HttpResponse, unavailable, V1ErrorFilter } fr
 import { decodeCursor, encodeCursor } from '../demo-portal/demo-portal.controller';
 import { RateLimit, RateLimitFailClosed } from '../common/rate-limit';
 import { PrismaService } from '../infrastructure/prisma/prisma.service';
+import { listNumberOf } from './certnet-status-queue';
 import { isProductIssuer, PRODUCT_ISSUERS } from './hosted-issuers';
+import { VcCredentialsService } from './vc-credentials.service';
 import { orgOfApiKey } from './vc.controllers';
 import { DPKI, Dpki, PKI, Pki, STATUS_CHECKER, TRUST_REGISTRY } from './vc.providers';
 import { readBearer } from '../demo-portal/portal-sessions';
@@ -81,7 +83,8 @@ export class ProductEventsService {
     @Inject(PKI) private readonly pki: Pki,
     @Inject(TRUST_REGISTRY) private readonly trustRegistry: TrustRegistry,
     @Inject(STATUS_CHECKER) private readonly statusChecker: StatusChecker,
-    @Inject(DPKI) private readonly dpki: Dpki | null
+    @Inject(DPKI) private readonly dpki: Dpki | null,
+    private readonly credentials: VcCredentialsService
   ) {}
 
   /**
@@ -180,17 +183,22 @@ export class ProductEventsService {
     // Verified now: the claims below are authenticated.
     const payload = decodeCredentialUnverified(compact).payload as {
       cong_doan: string;
-      status: { status_list: { uri: string; idx: number } };
+      status: { status_list?: { uri: string; idx: number }; certnet_status_list?: { id: string; idx: number } };
     };
-    const ref = payload.status.status_list;
+    // Verified: exactly one of the two. A list on CertNet only for a DID organisation while this
+    // server writes its lists there (CERTNET_STATUS_LISTS on), and only `identra-<org>-<n>`.
+    const certnet = payload.status.certnet_status_list;
+    const ref = certnet ?? payload.status.status_list!;
 
     // Each organisation signs its own stage only (also what its trust-list entry or CertNet record says).
     if (this.pki.issuers.filter(isProductIssuer).find((i) => i.name === claimedIssuer)?.congDoan !== payload.cong_doan) {
       throw refusal(400, 'ISSUER_NOT_TRUSTED', existing.length, 'This organisation does not sign this stage.');
     }
 
-    const m = STATUS_URI.exec(ref.uri);
-    const n = m && m[1] === this.pki.issuerUri(claimedIssuer) ? Number(m[2]) : NaN;
+    const m = certnet ? null : STATUS_URI.exec(payload.status.status_list!.uri);
+    const n = certnet
+      ? this.credentials.onCertNet(claimedIssuer) ? (listNumberOf(claimedIssuer, certnet.id) ?? NaN) : NaN
+      : m && m[1] === this.pki.issuerUri(claimedIssuer) ? Number(m[2]) : NaN;
 
     if (!Number.isSafeInteger(n) || !(await this.isAllocated(claimedIssuer, n, ref.idx))) {
       throw refusal(400, 'STATUS_NOT_ALLOCATED', existing.length, 'The event status entry was not allocated by this server.');
@@ -210,7 +218,8 @@ export class ProductEventsService {
           compact,
           compactHash: await productEventHash(compact, this.pki.hasher),
           statusListNumber: n,
-          statusIndex: ref.idx
+          statusIndex: ref.idx,
+          statusSource: certnet ? 'certnet' : 'identra'
         }
       });
     } catch (error) {
@@ -334,7 +343,10 @@ class EventsQueryDto {
 @Controller('issuers')
 @UseFilters(V1ErrorFilter)
 export class ProductEventListController {
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly credentials: VcCredentialsService
+  ) {}
 
   @Get(':name/credentials')
   @ApiBearerAuth()
@@ -353,13 +365,22 @@ export class ProductEventListController {
       },
       orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
       take: query.limit + 1,
-      select: { id: true, gtin: true, serial: true, seq: true, congDoan: true, status: true, createdAt: true }
+      select: {
+        id: true, gtin: true, serial: true, seq: true, congDoan: true, status: true, createdAt: true,
+        statusSource: true, statusListNumber: true, statusIndex: true
+      }
     });
     const rows = page.slice(0, query.limit);
     const last = rows[rows.length - 1];
+    const certnet = await this.credentials.certnetStates(name, rows);
 
     return {
-      items: rows.map((row) => ({ ...row, createdAt: row.createdAt.toISOString() })),
+      // `certnet` (events whose status lives on CertNet): the state of the latest write there, null before any.
+      items: rows.map(({ statusSource, statusListNumber: _n, statusIndex: _i, ...row }) => ({
+        ...row,
+        createdAt: row.createdAt.toISOString(),
+        ...(statusSource === 'certnet' ? { certnet: certnet.get(row.id) ?? null } : {})
+      })),
       nextCursor: page.length > query.limit && last ? encodeCursor(last.createdAt, last.id) : null
     };
   }

@@ -11,8 +11,7 @@ import {
   OFFER_SECONDS,
   OFFER_STATUS_SECONDS,
   type CredentialHandlers,
-  type CredentialIssuer,
-  type StatusListService
+  type CredentialIssuer
 } from '@identra/sdk-server';
 
 import { Client, createLiveCaps, LiveCaps, Reservation } from '../common/live-cap';
@@ -22,7 +21,7 @@ import { PrismaService } from '../infrastructure/prisma/prisma.service';
 import { RedisService } from '../infrastructure/redis/redis.service';
 import { isOpenId4Vci } from './hosted-issuers';
 import { VcCredentialsService } from './vc-credentials.service';
-import { ISSUER_CLOCK, PKI, Pki, STATUS_LIST_SERVICE, TRUST_REGISTRY } from './vc.providers';
+import { ISSUER_CLOCK, PKI, Pki, TRUST_REGISTRY } from './vc.providers';
 
 export const ISSUERS = Symbol('ISSUERS');
 /** The protocol state of every hosted issuer (the SDK prefixes its keys with the issuer URI). */
@@ -184,7 +183,7 @@ async function endPreviousOffers(hosted: HostedIssuer): Promise<void> {
 export const issuerProviders: Provider[] = [
   {
     provide: ISSUERS,
-    inject: [PKI, ISSUER_CLOCK, STATUS_LIST_SERVICE, RedisService, PrismaService, VcCredentialsService, TRUST_REGISTRY, ConfigService],
+    inject: [PKI, ISSUER_CLOCK, RedisService, PrismaService, VcCredentialsService, TRUST_REGISTRY, ConfigService],
     // The access-token, request-encryption and PIN keys are generated here, in memory: a restart
     // invalidates outstanding access tokens (at most 300 s old) and ends every pending offer.
     // An issuer that cannot sign (pki.unavailable) or whose trust-list entry does not fit is not
@@ -192,7 +191,6 @@ export const issuerProviders: Provider[] = [
     useFactory: async (
       pki: Pki,
       clock: Clock,
-      statusLists: StatusListService,
       redis: RedisService,
       prisma: PrismaService,
       credentials: VcCredentialsService,
@@ -228,7 +226,7 @@ export const issuerProviders: Provider[] = [
           issuerUri,
           display: hosted.display,
           signer,
-          allocateStatus: () => statusLists.allocate(hosted.name),
+          allocateStatus: () => credentials.allocateStatus(hosted.name),
           hasher: pki.hasher,
           verifier: pki.verifier,
           random: pki.random,

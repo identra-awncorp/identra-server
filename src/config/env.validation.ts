@@ -106,6 +106,14 @@ const envSchema = z.object({
   // Development and tests only: http://127.0.0.1:<port> or http://localhost:<port>, where requests
   // for the gateway origin are sent instead (identifiers stay canonical).
   CERTNET_GATEWAY_LOCAL_URL: z.string().optional(),
+  // Status lists of the DID issuers on CertNet (ADR-0020 addendum 2026-12-12): `on` or unset (off: DID
+  // issuers keep Identra-hosted lists). `on` needs DPKI and CERTNET_CHAIN_ID, and the server then reads
+  // orgs/<org>/certnet-account.key of every DID issuer (vc.providers.ts, certnet-status-queue.ts).
+  CERTNET_STATUS_LISTS: z.string().optional(),
+  // The chain id of CERTNET_NETWORK's chain: the only one the server's signer signs for.
+  CERTNET_CHAIN_ID: z.string().optional(),
+  // How often the CertNet status queue looks for due jobs, in ms.
+  CERTNET_STATUS_POLL_MS: z.coerce.number().int().min(100).max(60_000).default(2000),
   // Redis budget of the anonymous protocol state (docs/vc-api.md §8), global caps: live
   // verification sessions (5 minutes each), live c_nonces (5 minutes) and live offers per issuer
   // (10 minutes). Each client has a fixed share inside each cap.
@@ -132,13 +140,14 @@ const envSchema = z.object({
 
 export type Env = Omit<
   z.infer<typeof envSchema>,
-  'CORS_ORIGINS' | 'OTP_DEMO_ENABLED' | 'OTP_DEMO_PHONE_ALLOWLIST' | 'IDENTRA_ORG_API_KEY_HASHES' | 'CERTNET_NETWORK'
+  'CORS_ORIGINS' | 'OTP_DEMO_ENABLED' | 'OTP_DEMO_PHONE_ALLOWLIST' | 'IDENTRA_ORG_API_KEY_HASHES' | 'CERTNET_NETWORK' | 'CERTNET_STATUS_LISTS'
 > & {
   CORS_ORIGINS: string;
   OTP_DEMO_ENABLED: boolean;
   OTP_DEMO_PHONE_ALLOWLIST: string[];
   IDENTRA_ORG_API_KEY_HASHES: OrgApiKeyHash[];
   CERTNET_NETWORK?: CertNetNetwork;
+  CERTNET_STATUS_LISTS?: 'on';
 };
 
 /** The CertNet gateway of the DID trust path (ADR-0020); null when DPKI is off. */
@@ -150,6 +159,8 @@ export interface CertNetConfig {
   localUrl?: string;
 }
 
+/** The chain ids the signer accepts (certnet-signer.ts checks the same shape). */
+const CHAIN_ID = /^[\x21-\x7e]{1,64}$/;
 const CERTNET_NETWORKS: readonly string[] = ['local', 'testnet', 'mainnet'];
 const LOCAL_ORIGIN = /^http:\/\/(127\.0\.0\.1|localhost):([1-9][0-9]{0,4})$/;
 
@@ -259,6 +270,14 @@ export function validateEnv(config: Record<string, unknown>): Env {
     throw new Error('Invalid environment variables: IDENTRA_ORG_API_KEY_HASHES names an organisation that is not a hosted issuer');
   }
 
+  const statusLists = typeof config.CERTNET_STATUS_LISTS === 'string' && config.CERTNET_STATUS_LISTS !== '' ? config.CERTNET_STATUS_LISTS : undefined;
+  const chainId = env.CERTNET_CHAIN_ID === '' ? undefined : env.CERTNET_CHAIN_ID;
+
+  if (statusLists !== undefined && statusLists !== 'on') throw new Error('Invalid environment variables: CERTNET_STATUS_LISTS must be on or unset');
+  if (statusLists === 'on' && certnet === null) throw new Error('Invalid environment variables: CERTNET_STATUS_LISTS=on needs CERTNET_GATEWAY_URL and CERTNET_NETWORK');
+  if (statusLists === 'on' && chainId === undefined) throw new Error('Invalid environment variables: CERTNET_STATUS_LISTS=on needs CERTNET_CHAIN_ID');
+  if (chainId !== undefined && !CHAIN_ID.test(chainId)) throw new Error('Invalid environment variables: CERTNET_CHAIN_ID must be 1-64 printable ASCII characters, no space');
+
   const resolved: Env = {
     ...env,
     CORS_ORIGINS: env.CORS_ORIGINS ?? (isProduction ? '' : DEV_CORS_ORIGINS),
@@ -270,7 +289,9 @@ export function validateEnv(config: Record<string, unknown>): Env {
     IDENTRA_ORG_API_KEY_HASHES: apiKeyHashes,
     CERTNET_GATEWAY_URL: certnet?.gatewayUrl,
     CERTNET_NETWORK: certnet?.network,
-    CERTNET_GATEWAY_LOCAL_URL: certnet?.localUrl
+    CERTNET_GATEWAY_LOCAL_URL: certnet?.localUrl,
+    CERTNET_STATUS_LISTS: statusLists === 'on' ? 'on' : undefined,
+    CERTNET_CHAIN_ID: chainId
   };
 
   if (isProduction) {

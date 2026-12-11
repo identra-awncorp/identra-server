@@ -72,26 +72,48 @@ export const PRODUCT_ISSUERS: readonly string[] = HOSTED_ISSUERS.filter((issuer)
 export type ProductIssuer = Extract<HostedIssuerEntry, { kind: 'product' }>;
 export const isProductIssuer = (issuer: HostedIssuerEntry): issuer is ProductIssuer => issuer.kind === 'product';
 
+const UNG_TUYEN: Record<string, Scenario> = {
+  'ung-tuyen': {
+    vct: VCT.diploma,
+    claimSets: [
+      ['ho_ten', 'nganh', 'hang_tot_nghiep', 'nam_tot_nghiep'],
+      ['ho_ten', 'nganh']
+    ],
+    purpose: {
+      vi: 'Ứng tuyển vị trí kỹ sư phần mềm tại Nhà Tuyển Dụng Mẫu (DEMO)',
+      en: 'Job application: software engineer at the Sample Employer (DEMO)'
+    }
+  }
+};
+
+export interface HostedVerifierEntry {
+  name: string;
+  /**
+   * `x509`: signs its requests with `request.*`, client_id `x509_hash:`, listed in the trust list.
+   * `did` (ADR-0020 addendum 2026-12-12, only with DPKI): signs with `did.key.pem` + `did.json` (its
+   * key in `authentication`), client_id `decentralized_identifier:<did>`, available while the CertNet
+   * trust registry recognises its DID for VERIFIER_ROLE_TYPE; `display.vi` is the name
+   * `certnet:register -- recognise` writes.
+   */
+  identification: 'x509' | 'did';
+  display?: { vi: string; en: string };
+  scenarios: Record<string, Scenario>;
+}
+
 /**
- * The OpenID4VP verifiers this server hosts (docs/vc-api.md §6). A second verifier is one more
+ * The OpenID4VP verifiers this server hosts (docs/vc-api.md §6). A second X.509 verifier is one more
  * entry here plus its `request` key in IDENTRA_KEYS_DIR and its fingerprint in the trust list.
  * The query of each scenario is fixed here: a client cannot ask for other claims.
  */
-export const HOSTED_VERIFIERS: ReadonlyArray<{ name: string; scenarios: Record<string, Scenario> }> = [
+export const HOSTED_VERIFIERS: readonly HostedVerifierEntry[] = [
+  { name: 'nha-tuyen-dung-mau', identification: 'x509', scenarios: UNG_TUYEN },
   {
-    name: 'nha-tuyen-dung-mau',
-    scenarios: {
-      'ung-tuyen': {
-        vct: VCT.diploma,
-        claimSets: [
-          ['ho_ten', 'nganh', 'hang_tot_nghiep', 'nam_tot_nghiep'],
-          ['ho_ten', 'nganh']
-        ],
-        purpose: {
-          vi: 'Ứng tuyển vị trí kỹ sư phần mềm tại Nhà Tuyển Dụng Mẫu (DEMO)',
-          en: 'Job application: software engineer at the Sample Employer (DEMO)'
-        }
-      }
-    }
+    name: 'nha-tuyen-dung-certnet',
+    identification: 'did',
+    display: { vi: 'Nhà Tuyển Dụng Mẫu CertNet (DEMO)', en: 'Sample Employer on CertNet (DEMO)' },
+    scenarios: UNG_TUYEN
   }
 ];
+
+/** The verifiers hosted in this configuration: one identified by a DID only when DPKI is configured. */
+export const hostedVerifiers = (dpki: boolean): readonly HostedVerifierEntry[] => HOSTED_VERIFIERS.filter((v) => dpki || v.identification !== 'did');

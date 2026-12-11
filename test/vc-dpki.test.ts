@@ -12,7 +12,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, before, describe, it, type TestContext } from 'node:test';
 
-import { base64UrlDecode, createCertNetDidResolver, createCertNetTrustRegistry, createMappedFetch, isCertNetDid, productStageVct, utf8Decode, VCT } from '@identra/sdk-core';
+import { base64UrlDecode, createCertNetDidResolver, createCertNetTrustRegistry, createMappedFetch, isCertNetDid, productStageVct, utf8Decode, VCT, VERIFIER_ROLE_TYPE } from '@identra/sdk-core';
 import { ConfigService } from '@nestjs/config';
 import { NestExpressApplication } from '@nestjs/platform-express';
 import { Test } from '@nestjs/testing';
@@ -38,6 +38,8 @@ const DID_PRODUCT_ORGS = [
   ['kiem-dinh-certnet', 'kiem_dinh', 'Trung tâm Kiểm định Mẫu CertNet (DEMO)'],
   ['phan-phoi-certnet', 'phan_phoi', 'Công ty Phân phối Mẫu CertNet (DEMO)']
 ] as const;
+/** The DID verifier (addendum 2026-12-12), registered last by the script, recognised for the verifier role only. */
+const DID_VERIFIER = 'nha-tuyen-dung-certnet';
 const DPKI_ENV = { CERTNET_GATEWAY_URL: GATEWAY, CERTNET_NETWORK: NETWORK, CERTNET_GATEWAY_LOCAL_URL: `http://127.0.0.1:${STUB_PORT}`, CERTNET_CHAIN_ID: CHAIN_ID };
 const SCRIPT = join(__dirname, '../src/scripts/certnet-register.js');
 // CertNet's PUBLISHED localnet test wallet (2-test-vectors.md section 4): a well-known test mnemonic, not a secret.
@@ -156,9 +158,19 @@ describe('npm run certnet:register', () => {
       `GET /v1/trust-registry/issuers/${e}`, `GET /v1/trust-registry/issuers/${e}`, `GET /v1/trust-registry/issuers/${e}`
     ];
     const productDids = DID_PRODUCT_ORGS.map(([org]) => (JSON.parse(readFileSync(join(keys, 'orgs', org, 'did.json'), 'utf8')) as { did: string }).did);
+    const verifierDid = (JSON.parse(readFileSync(join(keys, 'orgs', DID_VERIFIER, 'did.json'), 'utf8')) as { did: string }).did;
 
-    // The school first, then the three product organisations, each the same way.
-    assert.deepEqual(firstRequests, [enc, ...productDids.map(encodeURIComponent)].flatMap(sequenceOf));
+    // The school first, then the three product organisations, then the DID verifier, each the same way.
+    assert.deepEqual(firstRequests, [enc, ...productDids.map(encodeURIComponent), encodeURIComponent(verifierDid)].flatMap(sequenceOf));
+    // The verifier's key signs requests: in authentication only. The issuers' sign credentials: assertionMethod only.
+    const verifierDoc = stub.dids.get(verifierDid)!;
+
+    assert.deepEqual([verifierDoc.authentication, verifierDoc.assertionMethod], [[`${verifierDid}#key-1`], []]);
+    assert.deepEqual([stub.dids.get(registered)!.authentication, stub.dids.get(registered)!.assertionMethod], [[], [`${registered}#key-1`]]);
+    assert.deepEqual(stub.trust.get(verifierDid), {
+      issuerDid: verifierDid, displayName: 'Nhà Tuyển Dụng Mẫu CertNet (DEMO)', recognition: 'recognized', reason: null, scopes: ['verification'], vcTypes: [VERIFIER_ROLE_TYPE], accreditedBy: ACCREDITOR.address
+    });
+    assert.match(firstRun.out, /nha-tuyen-dung-certnet: .*the trust registry says: recognised for the verifier role, shown as "Nhà Tuyển Dụng Mẫu CertNet \(DEMO\)"/);
     // Each product organisation is recognised for exactly its own stage's type, under the name of hosted-issuers.ts.
     for (const [i, [, congDoan, name]] of DID_PRODUCT_ORGS.entries()) {
       assert.deepEqual(stub.trust.get(productDids[i]!), {
@@ -166,7 +178,7 @@ describe('npm run certnet:register', () => {
       });
       assert.match(firstRun.out, new RegExp(`the trust registry says: recognised for product events of stage ${congDoan}`));
     }
-    assert.equal(new Set([registered, ...productDids]).size, 4, 'four keys, four DIDs');
+    assert.equal(new Set([registered, ...productDids, verifierDid]).size, 5, 'five keys, five DIDs');
 
     // Addresses only: no key, no mnemonic word sequence, no accreditor key.
     const mnemonic = readFileSync(accountPath, 'utf8').trim();
@@ -800,8 +812,8 @@ describe('start-up check of the DID issuer', () => {
     copyFileSync(join(didFiles(keys), 'did.key.pem'), join(didFiles(dir), 'did.key.pem'));
     chmodSync(join(didFiles(dir), 'did.key.pem'), 0o600);
     writeFileSync(join(didFiles(dir), 'did.json'), JSON.stringify({ did: 'did:certnet:testnet:abc', kid: 'did:certnet:testnet:abc#key-1' }));
-    // The product organisations' files as registered: only the school's names another network.
-    for (const [org] of DID_PRODUCT_ORGS) {
+    // The product organisations' and the DID verifier's files as registered: only the school's names another network.
+    for (const org of [...DID_PRODUCT_ORGS.map(([o]) => o), DID_VERIFIER]) {
       mkdirSync(join(dir, 'orgs', org), { mode: 0o700 });
       for (const f of ['did.key.pem', 'did.json']) copyFileSync(join(keys, 'orgs', org, f), join(dir, 'orgs', org, f));
       chmodSync(join(dir, 'orgs', org, 'did.key.pem'), 0o600);
@@ -1193,6 +1205,8 @@ describe('the DID issuer truong-mau-certnet and the hosted verifier', () => {
 
     assert.deepEqual(health.services.dpki, { status: 'up', network: NETWORK });
     assert.equal(health.services.statusLists.status, 'up');
+    // Status lists on CertNet are off here (CERTNET_STATUS_LISTS unset): no such component.
+    assert.equal(health.services.certnetStatus, undefined);
     assert.equal(stub.requests.length, seen);
   });
 });

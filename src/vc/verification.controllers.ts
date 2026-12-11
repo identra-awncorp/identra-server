@@ -35,8 +35,8 @@ export const SESSION_RECORDS_PER_LIVE_SESSION = SESSION_KEEP_SECONDS / SESSION_S
 /** Session id → the id of its live place (5 minutes), so that a final response frees the place. */
 const placesOf = (redis: RedisService) => createRedisStateStore(redis.getClient(), 'vp-place');
 
-const known = (verifier: string, scenario: string) =>
-  HOSTED_VERIFIERS.some((v) => v.name === verifier && Object.hasOwn(v.scenarios, scenario));
+const known = (verifiers: HostedVerifiers, verifier: string, scenario: string) =>
+  verifiers.hosts(verifier) && HOSTED_VERIFIERS.some((v) => v.name === verifier && Object.hasOwn(v.scenarios, scenario));
 
 class CreateSessionDto {
   @IsString()
@@ -83,7 +83,7 @@ export class VerificationSessionsController {
   @HttpCode(201)
   @RateLimit('sessionCreation')
   async create(@Body() body: CreateSessionDto, @Req() req: { ip?: string }) {
-    if (!known(body.verifier, body.scenario)) throw apiError(404, 'NOT_FOUND', 'No such verifier or scenario.');
+    if (!known(this.verifiers, body.verifier, body.scenario)) throw apiError(404, 'NOT_FOUND', 'No such verifier or scenario.');
 
     const verifier = await this.verifiers.available(body.verifier);
 
@@ -134,7 +134,8 @@ export class VerificationSessionsController {
     for (const verifier of this.verifiers.built()) {
       const session = await verifier.session(id);
 
-      if (session) return session;
+      // The verifier's DID beside its name on the DID path (the website shows both), null on X.509.
+      if (session) return { ...session, verifier: { ...session.verifier, did: verifier.did } };
     }
 
     throw apiError(404, 'NOT_FOUND', 'No such verification session.');

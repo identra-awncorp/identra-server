@@ -1,6 +1,8 @@
-// The CertNet transaction signer of `npm run certnet:register` (ADR-0020 decision 14), and nothing
-// else: the API process never loads this module or the libraries below (test/certnet-signer.test.ts
-// checks the imports).
+// The CertNet transaction signer (ADR-0020 decision 14) of `npm run certnet:register` and of the status
+// queue (src/vc/certnet-status-queue.ts, ADR-0020 addendum 2026-12-12). Only those two import it
+// (test/certnet-signer.test.ts checks the imports): the API process loads this module and the
+// libraries below only when CERTNET_STATUS_LISTS is on, to sign the status-list writes of the hosted
+// DID issuers with their account keys (orgs/<org>/certnet-account.key).
 //
 // An account is a secp256k1 key, from a BIP-39 mnemonic (path m/44'/118'/0'/0/0, the Cosmos one) or
 // a raw 32-byte key in hex; its address is bech32 `certnet` of RIPEMD160(SHA256(compressed key)).
@@ -16,7 +18,11 @@
 // for the messages in CERTNET_MESSAGES only: their field numbers were read on 11/12/2026 from the
 // chain's own CLI (`certnetd tx encode` on certnet-testnet-1, then decoding the bytes), all fields
 // strings. Any other type, an unknown or missing field, or a non-string value is refused, never
-// guessed. The read-back after the broadcast is what checks the outcome.
+// guessed. The read-back after the broadcast is what checks the outcome. Known gap: the field numbers
+// of MsgCreateStatusList and MsgUpdateStatusEntry (x/credstatus) are not read yet (they need
+// `certnetd tx encode` on the chain), so their `@type` form is refused with a message saying so; their
+// protobuf-Any form is signed like any other. With `SignIntent.fields` a message in `@type` form must
+// also carry each named field with exactly that value (compared before encoding).
 //
 // The caller states what it means to sign (SignIntent) and anything else is refused, so a malicious or
 // compromised gateway cannot have this key sign another transaction: the chain id must be the
@@ -57,7 +63,15 @@ export interface SignIntent {
   contains: readonly string[];
   /** The only did:certnet DID the message may name (also required in it); unset: not checked. */
   did?: string;
+  /**
+   * A message in the gateway's `@type` JSON form must hold each of these fields with exactly this
+   * value (compared before encoding; the server encodes from them). `contains` applies to both forms.
+   */
+  fields?: Readonly<Record<string, string>>;
 }
+
+/** The status-list messages of x/credstatus, whose protobuf field numbers are not known yet. */
+const STATUS_MESSAGES = ['MsgCreateStatusList', 'MsgUpdateStatusEntry'];
 
 const DID_IN_BYTES = /did:certnet:[A-Za-z0-9._%:-]*/g;
 
@@ -107,7 +121,7 @@ export function readAccount(text: string): CertNetAccount {
   return {
     address,
     signTx(unsigned, intent) {
-      const tx = checkIntent(checkUnsignedTx(unsigned, address), intent);
+      const tx = checkIntent(checkUnsignedTx(unsigned, address, intent?.fields), intent);
       const bodyBytes = message(...tx.messages.map((m) => bytesField(1, message(stringField(1, m.typeUrl), bytesField(2, m.value)))));
       const signerInfo = message(
         bytesField(1, message(stringField(1, SECP256K1_PUBKEY), bytesField(2, message(bytesField(1, publicKey))))),
@@ -145,7 +159,7 @@ function uint64(v: unknown, name: string): bigint {
 }
 
 /** The answer as a transaction of `address` this module can sign, or UnsignedTxRefused. */
-function checkUnsignedTx(u: unknown, address: string): UnsignedTx {
+function checkUnsignedTx(u: unknown, address: string, fields?: SignIntent['fields']): UnsignedTx {
   if (!isObject(u)) throw new UnsignedTxRefused('the answer is not an UnsignedTxResponse');
   if (u.mode !== 'non_custodial') throw new UnsignedTxRefused('mode is not non_custodial');
   if (u.signerAddress !== address) throw new UnsignedTxRefused(`signerAddress is not this account (${address})`);
@@ -164,7 +178,7 @@ function checkUnsignedTx(u: unknown, address: string): UnsignedTx {
   if (!Array.isArray(u.messages) || u.messages.length === 0) throw new UnsignedTxRefused('the transaction has no message');
 
   const messages = u.messages.map((m: unknown, i: number) => {
-    if (isObject(m) && '@type' in m) return encodeCertNetMessage(m, i);
+    if (isObject(m) && '@type' in m) return encodeCertNetMessage(m, i, fields);
 
     const any = isObject(m) && Object.keys(m).sort().join() === 'typeUrl,value' ? m : null;
 
@@ -203,9 +217,21 @@ export const CERTNET_MESSAGES: Readonly<Record<string, Readonly<Record<string, r
 };
 
 /** A message in the gateway's `@type` JSON form, encoded as the chain does, or UnsignedTxRefused. */
-function encodeCertNetMessage(m: Record<string, unknown>, i: number): { typeUrl: string; value: Uint8Array } {
+function encodeCertNetMessage(m: Record<string, unknown>, i: number, fields?: SignIntent['fields']): { typeUrl: string; value: Uint8Array } {
   const typeUrl = m['@type'];
   const layout = typeof typeUrl === 'string' && Object.hasOwn(CERTNET_MESSAGES, typeUrl) ? CERTNET_MESSAGES[typeUrl] : undefined;
+  const name = typeof typeUrl === 'string' ? typeUrl.slice(typeUrl.lastIndexOf('.') + 1) : '';
+
+  if (!layout && STATUS_MESSAGES.includes(name)) {
+    throw new UnsignedTxRefused(
+      `messages[${i}] is ${name} in @type JSON form, which this signer cannot encode yet: the protobuf field numbers of ${name} are not known (they need \`certnetd tx encode\` on the CertNet chain); only its protobuf-Any form { typeUrl, value } is signed`
+    );
+  }
+
+  // Exactly what the caller means to write, before anything is encoded.
+  for (const [field, expected] of Object.entries(fields ?? {})) {
+    if (!Object.hasOwn(m, field) || m[field] !== expected) throw new UnsignedTxRefused(`messages[${i}].${field} is not ${JSON.stringify(expected)}`);
+  }
 
   if (!layout) throw new UnsignedTxRefused(`messages[${i}] has @type ${JSON.stringify(typeUrl)}, which this signer has no field numbers for`);
 

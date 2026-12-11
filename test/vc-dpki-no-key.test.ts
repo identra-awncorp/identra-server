@@ -47,8 +47,8 @@ describe('DPKI on, no DID key for truong-mau-certnet', () => {
     await assert.rejects(loadPki('production'), (e: Error) => /truong-mau-certnet \(did: a DID issuer signs with orgs\/truong-mau-certnet\/did\.json and did\.key\.pem/.test(e.message));
   });
 
-  it('outside production the DID organisations (none registered) are the only ones that cannot sign', async () => {
-    assert.deepEqual([...(await loadPki('development')).unavailable.keys()], ['truong-mau-certnet', 'nha-san-xuat-certnet', 'kiem-dinh-certnet', 'phan-phoi-certnet']);
+  it('outside production the DID organisations (none registered, the DID verifier too) are the only ones that cannot sign', async () => {
+    assert.deepEqual([...(await loadPki('development')).unavailable.keys()], ['truong-mau-certnet', 'nha-san-xuat-certnet', 'kiem-dinh-certnet', 'phan-phoi-certnet', 'nha-tuyen-dung-certnet']);
   });
 
   it('its routes answer 503, health says dpki and statusLists down; truong-mau is unaffected', async () => {

@@ -1,6 +1,7 @@
 import { Module } from '@nestjs/common';
 
 import { DemoPortalModule } from '../demo-portal/demo-portal.controller';
+import { CertNetStatusQueue } from './certnet-status-queue';
 import { IssuerProtocolController, PortalOffersController } from './issuer.controllers';
 import { issuerProviders, ISSUERS } from './issuers';
 import { productControllers, ProductEventsService, productProviders } from './products';
@@ -37,7 +38,9 @@ import { VERIFIER_CLOCK, VERIFIER_MONITOR, verifierProviders, VERIFIERS } from '
     // Test seam only (delays inside a status change); nothing in production.
     { provide: STATUS_CHANGE_HOOKS, useValue: {} },
     VcCredentialsService,
-    IssuerAdminGuard
+    IssuerAdminGuard,
+    // Started on module init only when CERTNET_STATUS_LISTS is on; stopped on shutdown.
+    CertNetStatusQueue
   ],
   exports: [
     PKI,
@@ -51,7 +54,8 @@ import { VERIFIER_CLOCK, VERIFIER_MONITOR, verifierProviders, VERIFIERS } from '
     VERIFIERS,
     VERIFIER_MONITOR,
     VcCredentialsService,
-    ProductEventsService
+    ProductEventsService,
+    CertNetStatusQueue
   ]
 })
 export class VcModule {}

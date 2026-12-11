@@ -8,6 +8,7 @@ import { apiError, V1ErrorFilter } from '../common/http-errors';
 import { RateLimit, RateLimitFailClosed } from '../common/rate-limit';
 import { PrismaService } from '../infrastructure/prisma/prisma.service';
 import { StudentProfile } from './demo-accounts';
+import { latestCertNetStates } from '../vc/certnet-status-queue';
 import { DemoPortalGuard, PortalSession, PortalSessionData, PortalSessions } from './portal-sessions';
 
 class PortalLoginDto {
@@ -106,6 +107,8 @@ export class DemoPortalController {
       where: { issuerName: session.issuerName, username: { in: [...new Set(rows.map((row) => row.subjectRef))] } }
     });
     const profiles = new Map(accounts.map((a) => [a.username, a.profile as unknown as Partial<StudentProfile>]));
+    const onCertNet = rows.filter((row) => row.statusSource === 'certnet');
+    const certnet = await latestCertNetStates(this.prisma, session.issuerName, onCertNet.map((row) => ({ listNumber: row.statusListNumber, idx: row.statusIndex })));
 
     return {
       items: rows.map((row) => ({
@@ -114,6 +117,8 @@ export class DemoPortalController {
         studentName: profiles.get(row.subjectRef)?.hoTen ?? null,
         issuedAt: row.issuedAt.toISOString(),
         status: row.status,
+        // Status on CertNet: where its latest write there stands (pending, confirmed, failed), null before any.
+        ...(row.statusSource === 'certnet' ? { certnet: certnet.get(`${row.statusListNumber}/${row.statusIndex}`) ?? null } : {}),
         canRevoke: row.status !== 'revoked'
       })),
       nextCursor: page.length > query.limit && last ? encodeCursor(last.issuedAt, last.id) : null
