@@ -88,6 +88,8 @@ export class VcCredentialsService {
     const { n, idx } = await this.statusLists.allocate(issuerName, { entries: CERTNET_LIST_ENTRIES });
 
     await ensureCreateListJob(this.prisma, issuerName, n);
+    // The next list is created ahead, so a rollover finds it confirmed instead of waiting (and burning the token).
+    await ensureCreateListJob(this.prisma, issuerName, n + 1);
 
     try {
       await waitForListConfirmed(this.prisma, issuerName, n, waitMs);

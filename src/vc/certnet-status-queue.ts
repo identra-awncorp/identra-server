@@ -215,7 +215,9 @@ export class CertNetStatusQueue implements OnModuleInit, OnModuleDestroy {
   }
 
   /**
-   * One pass: every due pending job in id order, one at a time. A set_status job runs only once its
+   * One pass: due pending jobs, list creations first, then the longest-waiting (a job retried with backoff moves
+   * back, so no set of jobs that keep failing holds the head; order within an entry does not matter, its target
+   * is the ledger's), one at a time. A set_status job runs only once its
    * list is confirmed on CertNet; until then the query leaves it out, so no number of such jobs can
    * hold the head of the queue against other jobs.
    */
@@ -226,13 +228,18 @@ export class CertNetStatusQueue implements OnModuleInit, OnModuleDestroy {
         AND (j."kind" = 'create_list' OR EXISTS (
           SELECT 1 FROM "CertNetStatusJob" c
           WHERE c."kind" = 'create_list' AND c."state" = 'confirmed' AND c."issuerName" = j."issuerName" AND c."listNumber" = j."listNumber"))
-      ORDER BY j."id" LIMIT 100`;
+      ORDER BY (j."kind" = 'create_list') DESC, j."nextAttemptAt", j."id" LIMIT 100`;
 
     for (const job of due) {
       if (this.stopped) return;
 
       await this.attempt(job);
     }
+  }
+
+  /** Jobs not confirmed (pending or failed): with the queue off, any of them is a write CertNet will not get. */
+  async unfinished(): Promise<number> {
+    return this.prisma.certNetStatusJob.count({ where: { state: { in: ['pending', 'failed'] } } });
   }
 
   /**
@@ -257,10 +264,12 @@ export class CertNetStatusQueue implements OnModuleInit, OnModuleDestroy {
       await this.run(job);
       await this.prisma.certNetStatusJob.update({ where: { id: job.id }, data: { state: 'confirmed', confirmedAt: new Date(), lastError: null } });
 
-      // The entry is in sync with the ledger: older jobs of it have nothing left to do.
+      // The entry is in sync with the ledger: older FAILED jobs of it are closed (they never run again).
+      // Older pending ones are left to run: one may have broadcast a transaction that lands after this
+      // read, and its own next attempt compares CertNet with the ledger again and repairs it.
       if (job.kind === 'set_status') {
         await this.prisma.certNetStatusJob.updateMany({
-          where: { kind: 'set_status', issuerName: job.issuerName, listNumber: job.listNumber, idx: job.idx, id: { lt: job.id }, state: { in: ['pending', 'failed'] } },
+          where: { kind: 'set_status', issuerName: job.issuerName, listNumber: job.listNumber, idx: job.idx, id: { lt: job.id }, state: 'failed' },
           data: { state: 'confirmed', confirmedAt: new Date(), lastError: `superseded by job ${job.id}` }
         });
       }

@@ -77,11 +77,12 @@ export class HealthService {
       trustList.check(),
       statusLists.check().catch(down),
       verifiers.check().catch(down),
-      certnetQueue.enabled ? certnetQueue.check().catch(down) : null
+      // Off, but writes to CertNet still waiting from when it was on: they will never run, so say so.
+      certnetQueue.enabled ? certnetQueue.check().catch(down) : certnetQueue.unfinished().then((n) => (n > 0 ? ('down' as const) : null), () => null)
     ]);
 
-    // `certnetStatus` only with CERTNET_STATUS_LISTS on: `down` when a write to CertNet failed for good
-    // or has waited more than 10 minutes (the gateway is not asked here).
+    // `certnetStatus`: with CERTNET_STATUS_LISTS on, `down` when a write to CertNet failed for good; off, present (`down`) only while writes queued when it was on are unfinished
+    // (or one waited more than 10 minutes; the gateway is not asked here).
     return { trustList: { status: t }, statusLists: { status: s }, verifier: { status: v }, ...this.dpki(pki), ...(c ? { certnetStatus: { status: c } } : {}) };
   }
 

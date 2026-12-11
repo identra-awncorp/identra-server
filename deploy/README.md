@@ -273,8 +273,10 @@ server's list, so it is never lost when CertNet is down. A `set_status` job mean
 (issuer, list, idx) on CertNet say what the ledger row says NOW": its target is read from the
 credential or product event at each attempt, not taken from the job (its `status` column is only
 what was asked then). So a job retried late never writes a stale status, and once an entry is in
-sync every older pending or failed job of it is closed as `confirmed` with `lastError`
-`superseded by job <id>`. One worker in the api does the jobs one at a time, in id order; a
+sync every older FAILED job of it is closed as `confirmed` with `lastError` `superseded by job <id>`
+(older pending ones still run: one may have broadcast a transaction that lands later, and its own next
+attempt compares CertNet with the ledger again). One worker in the api does the jobs one at a time,
+list creations first, then the longest-waiting; a
 `set_status` job waits (is not even picked up) until its list's `create_list` is confirmed. Each
 attempt first reads the list on CertNet and stops when it already says so. No answer, `5xx`, `429`
 or a chain answer with a non-zero `code` (`lastError` says the code): retried with backoff up to
@@ -283,7 +285,8 @@ CertNet when the ledger says otherwise, or another `4xx` at Prepare: the job is 
 (`lastError` holds a short reason, never a key or transaction bytes).
 
 New credentials and events get an index only from a list confirmed on CertNet: the queue creates
-the issuer's current list at start-up, and at a rollover to list n+1 an issuance waits up to 5 s for
+the issuer's current list at start-up and queues list n+1 as soon as list n is used, so a rollover
+normally finds it ready; if not, an issuance waits up to 5 s for
 the queue to create it, else answers `503` (issuance temporarily unavailable; the reserved index
 stays unused). The operator can also create a list ahead with
 `node dist/src/scripts/certnet-register.js status-list <org> [n]` (default n 1; signed by the org's
