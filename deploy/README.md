@@ -215,6 +215,84 @@ school's. API keys (`IDENTRA_ORG_API_KEY_HASHES`) are optional: the samples are 
    nothing. Check `https://identra.awncorp.vn/01/09520123456788/21/SN-2026-100001` on a website
    built with CertNet.
 
+### DID verifier (DPKI, `nha-tuyen-dung-certnet`)
+
+The employer of the CertNet demo (ADR-0020 addendum 2026-12-12). It exists only with DPKI on and
+is then a hosted organisation like the others: **production refuses to start until
+`orgs/nha-tuyen-dung-certnet/did.key.pem` and `did.json` exist** (so with DPKI on, do the steps
+below BEFORE deploying an image that has it). It signs its OpenID4VP requests with its DID key
+(no `x5c`; `client_id` = `decentralized_identifier:<did>`), whose key must be in the DID's
+`authentication` relation (not `assertionMethod`: it signs requests, never credentials). It can
+create sessions while CertNet's trust registry recognises its DID for the verifier role
+`https://identra.awncorp.vn/vai/ben-kiem/v1` (`VERIFIER_ROLE_TYPE`; TEMPORARY: CertNet 0.2 has no
+verifier registry, so the issuer registry is used with this type, which no credential carries); the
+server re-checks that hourly. Not recognised: its session creation answers `503` and
+`/v1/health` shows `verifier: down`; the X.509 verifier `nha-tuyen-dung-mau` is unaffected.
+`GET /v1/verification/sessions/:id` now gives `verifier: { name, did }` (`did` null on X.509).
+
+1. `sudo install -d -m 700 -o 10001 -g 10001 /etc/identra/keys/orgs/nha-tuyen-dung-certnet`
+2. Its DID, as for the issuers (step 2 above), with `did nha-tuyen-dung-certnet`: the script puts
+   its key in `authentication` and writes `did.key.pem`, `certnet-account.key` (mode 600) and
+   `did.json`.
+3. Recognition by the accrediting body: `displayName` `Nhà Tuyển Dụng Mẫu CertNet (DEMO)`,
+   `vcTypes` exactly `["https://identra.awncorp.vn/vai/ben-kiem/v1"]`. Check:
+   `curl -s "https://api-certnet.awncorp.vn/v1/trust-registry/issuers/<did>?vcType=https%3A%2F%2Fidentra.awncorp.vn%2Fvai%2Fben-kiem%2Fv1"`.
+4. Deploy; the log says `Loaded the keys of 10 of 10 hosted organisations` and, after the first
+   session, nothing about `Verifier nha-tuyen-dung-certnet cannot create sessions`.
+
+### Status lists on CertNet (`CERTNET_STATUS_LISTS`): off in production until decided
+
+With `CERTNET_STATUS_LISTS=on` (DPKI on, `CERTNET_CHAIN_ID` required; anything but `on` or unset is
+refused) the DID issuers' NEW credentials and product events carry
+`status.certnet_status_list { id: "identra-<org>-<n>", idx }` instead of this server's list
+(ADR-0020 addendum 2026-12-12): an index below 1000 of the server's list n (still its ledger),
+mirrored on CertNet (`x/credstatus`, `maxIndex` 1000). Credentials issued before keep their
+`status_list` and verify as before. Unset = today's behaviour exactly.
+
+**Security boundary change.** The api then reads `orgs/<org>/certnet-account.key` of the four DID
+issuers at start-up and holds those account keys in memory to sign the list writes (Prepare →
+sign → `POST /v1/tx/broadcast`). Each file must exist, be a regular file and not be readable by
+group or others (`mode & 077 == 0`, i.e. 600, owner 10001); otherwise that organisation is
+unavailable and **production refuses to start**, naming the file and the reason (never its
+content). The key directory stays mounted read-only; the keys are never logged, returned or stored
+(the log says only `Status lists on CertNet: 4 account keys loaded`). Whoever can read the api's
+memory can now spend these accounts' fees and rewrite these lists: the same trust as the DID keys
+already in it. Each account must be funded for its fees.
+
+Variables:
+
+| Variable | Value |
+|---|---|
+| `CERTNET_STATUS_LISTS` | `on` or unset |
+| `CERTNET_CHAIN_ID` | the chain id of `CERTNET_NETWORK` (the only one signed for; also what `certnet:register` signs for) |
+| `CERTNET_STATUS_POLL_MS` | optional, default `2000` (100 to 60000): how often the queue looks for due writes |
+
+How it works: every write is a job in Postgres (`CertNetStatusJob`). A revocation (or suspension)
+inserts its job in the SAME transaction as the row and the server's list, so it is never lost when
+CertNet is down. One worker in the api does the jobs one at a time; each first reads the list on
+CertNet and stops when it already says so. No answer, `5xx` or `429`: retried with backoff up to
+60 s. A transaction the signer refuses, a list owned by another account, or another `4xx`: the job
+is `failed` for good (`lastError` holds a short reason, never a key or transaction bytes). The new
+list of an issuer is created by the queue before it is needed; the operator can also create one with
+`node dist/src/scripts/certnet-register.js status-list <org> [n]` (default n 1; signed by the org's
+account key, read back owned by it).
+
+Known gap before turning it on against the real testnet: the gateway's `@type` message form of
+`MsgCreateStatusList` and `MsgUpdateStatusEntry` is refused by the signer until their protobuf field
+numbers are read with `certnetd tx encode` on the VPS (the signer says so in `lastError`); only the
+protobuf-Any form is signed.
+
+The portal and the product listing (`GET /v1/demo/school/credentials`, `GET /v1/issuers/:name/credentials`)
+and `POST …/status` give `certnet: pending | confirmed | failed | null` for such rows (null: nothing
+written yet). Say "Đã ghi thu hồi, đang chờ CertNet xác nhận" for pending (a verifier may still read
+"valid" on CertNet meanwhile), "Đã thu hồi (CertNet đã xác nhận)" for confirmed, "Chưa ghi được lên
+CertNet" for failed.
+
+`/v1/health` gains `certnetStatus: { status }` (only when on): `down` when any job failed, or one
+has been pending for more than 10 minutes. Find them with
+`$C exec db psql -U identra -d identra -c 'SELECT id, kind, "statusListId", idx, status, state, attempts, "lastError" FROM "CertNetStatusJob" WHERE state <> '"'"'confirmed'"'"' ORDER BY id'`;
+after fixing the cause, `UPDATE "CertNetStatusJob" SET state = 'pending', "nextAttemptAt" = now() WHERE id = …` retries one.
+
 The key directory must not contain CA keys: the server refuses to start when it finds a `ca/`
 directory or a `ca.key.pem` anywhere under it (ADR-0015 §2, ADR-0016 §6).
 
