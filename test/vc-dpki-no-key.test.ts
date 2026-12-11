@@ -1,4 +1,4 @@
-// DPKI on but truong-mau-certnet has no DID key yet (certnet:register not run): the existing rule
+// DPKI on but truong-mau-certnet (and the three DID product organisations) have no DID key yet (certnet:register not run): the existing rule
 // for hosted organisations (vc.providers.ts). Production refuses to start, naming it; elsewhere the
 // server starts, its routes answer 503 and health says so. The other organisations are unaffected.
 import assert from 'node:assert/strict';
@@ -47,8 +47,8 @@ describe('DPKI on, no DID key for truong-mau-certnet', () => {
     await assert.rejects(loadPki('production'), (e: Error) => /truong-mau-certnet \(did: a DID issuer signs with orgs\/truong-mau-certnet\/did\.json and did\.key\.pem/.test(e.message));
   });
 
-  it('outside production it is the only organisation that cannot sign', async () => {
-    assert.deepEqual([...(await loadPki('development')).unavailable.keys()], ['truong-mau-certnet']);
+  it('outside production the DID organisations (none registered) are the only ones that cannot sign', async () => {
+    assert.deepEqual([...(await loadPki('development')).unavailable.keys()], ['truong-mau-certnet', 'nha-san-xuat-certnet', 'kiem-dinh-certnet', 'phan-phoi-certnet']);
   });
 
   it('its routes answer 503, health says dpki and statusLists down; truong-mau is unaffected', async () => {

@@ -105,7 +105,7 @@ export function copiedKeysDir(dir: string): string {
   mkdirSync(join(dir, 'orgs'), { recursive: true, mode: 0o700 });
   for (const f of ['trust-list-signer', 'root.cert.pem', 'trust-list.source.json']) symlinkSync(join(pki, f), join(dir, f));
 
-  for (const org of readdirSync(join(pki, 'orgs')).filter((o) => o !== 'truong-mau-certnet')) {
+  for (const org of readdirSync(join(pki, 'orgs')).filter((o) => !o.endsWith('-certnet'))) {
     mkdirSync(join(dir, 'orgs', org), { mode: 0o700 });
 
     for (const file of readdirSync(join(pki, 'orgs', org)).filter((f) => f.endsWith('.pem'))) {

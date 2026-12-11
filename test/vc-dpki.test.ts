@@ -12,21 +12,32 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, before, describe, it, type TestContext } from 'node:test';
 
-import { base64UrlDecode, createCertNetDidResolver, createCertNetTrustRegistry, createMappedFetch, isCertNetDid, utf8Decode, VCT } from '@identra/sdk-core';
+import { base64UrlDecode, createCertNetDidResolver, createCertNetTrustRegistry, createMappedFetch, isCertNetDid, productStageVct, utf8Decode, VCT } from '@identra/sdk-core';
 import { ConfigService } from '@nestjs/config';
 import { NestExpressApplication } from '@nestjs/platform-express';
 import { Test } from '@nestjs/testing';
 
+import { appendProductEvent, type StatusListService } from '@identra/sdk-server';
+import { createProductVerifier } from '@identra/sdk-client/product';
+
+import { PrismaService } from '../src/infrastructure/prisma/prisma.service';
 import { readAccount } from '../src/scripts/certnet-signer';
+import { ProductEventsService } from '../src/vc/products';
 import { ISSUERS, IssuerRegistry } from '../src/vc/issuers';
-import { CLOCK, PKI, Pki, vcProviders } from '../src/vc/vc.providers';
-import { call, LOCAL, login, newOffer, newWallet, nodeFetch, ORIGIN, PORT } from './e2e-world';
+import { CLOCK, PKI, Pki, STATUS_LIST_SERVICE, vcProviders } from '../src/vc/vc.providers';
+import { call, derOf, LOCAL, login, newOffer, newWallet, nodeFetch, ORIGIN, PORT } from './e2e-world';
 import { CHAIN_ID, GATEWAY, NETWORK, startStubGateway, StubGateway } from './certnet-stub';
 import { copiedKeysDir, createTestApp, portalPasswordOf, PROVISION_ENV, randomIp, TEST_REGISTRAR_PASSWORD, TEST_REGISTRAR_PASSWORD_CERTNET, uniqueIp } from './helpers';
 
 const STUB_PORT = 47450;
 const DID_ISSUER = 'truong-mau-certnet';
 const DISPLAY_NAME = 'Trường Mẫu CertNet (DEMO)';
+/** The DID product organisations (ADR-0020 addendum), each recognised for its own stage only, after the school in the script's order. */
+const DID_PRODUCT_ORGS = [
+  ['nha-san-xuat-certnet', 'san_xuat', 'Công ty Sản xuất Mẫu CertNet (DEMO)'],
+  ['kiem-dinh-certnet', 'kiem_dinh', 'Trung tâm Kiểm định Mẫu CertNet (DEMO)'],
+  ['phan-phoi-certnet', 'phan_phoi', 'Công ty Phân phối Mẫu CertNet (DEMO)']
+] as const;
 const DPKI_ENV = { CERTNET_GATEWAY_URL: GATEWAY, CERTNET_NETWORK: NETWORK, CERTNET_GATEWAY_LOCAL_URL: `http://127.0.0.1:${STUB_PORT}`, CERTNET_CHAIN_ID: CHAIN_ID };
 const SCRIPT = join(__dirname, '../src/scripts/certnet-register.js');
 // CertNet's PUBLISHED localnet test wallet (2-test-vectors.md section 4): a well-known test mnemonic, not a secret.
@@ -60,8 +71,13 @@ const ACCREDITOR = accountFile(join(work, 'accreditor.key'));
 /** IDENTRA_KEYS_DIR with room for orgs/truong-mau-certnet, which certnet:register writes. */
 const keysCopy = (name: string) => copiedKeysDir(join(work, name));
 
-/** The real command, as an operator runs it (asynchronously: the stub gateway lives in this process). */
+/**
+ * The real command, as an operator runs it (asynchronously: the stub gateway lives in this process).
+ * A single step (`did`, `recognise`) is run for DID_ISSUER only (`-- did truong-mau-certnet`), which
+ * these tests are about; no step at all is every hosted DID organisation.
+ */
 function register(env: Record<string, string>, ...args: string[]): Promise<{ code: number | null; out: string }> {
+  if (args.length === 1 && ['did', 'recognise'].includes(args[0]!)) args = [args[0]!, DID_ISSUER];
   const child = spawn(process.execPath, [SCRIPT, ...args], { env: { ...process.env, ...DPKI_ENV, CERTNET_ACCREDITOR_KEY_FILE: ACCREDITOR.path, ...env } });
   let out = '';
 
@@ -134,11 +150,23 @@ describe('npm run certnet:register', () => {
     assert.deepEqual(stub.trust.get(registered), {
       issuerDid: registered, displayName: DISPLAY_NAME, recognition: 'recognized', reason: null, scopes: ['education'], vcTypes: [VCT.diploma], accreditedBy: ACCREDITOR.address
     });
-    assert.deepEqual(firstRequests, [
-      `GET /v1/dids/${enc}`, 'POST /v1/dids', 'POST /v1/tx/broadcast', `GET /v1/dids/${enc}`, `GET /v1/dids/${enc}`,
-      `GET /v1/trust-registry/issuers/${enc}`, 'POST /v1/trust-registry/issuers', 'POST /v1/tx/broadcast',
-      `GET /v1/trust-registry/issuers/${enc}`, `GET /v1/trust-registry/issuers/${enc}`, `GET /v1/trust-registry/issuers/${enc}`
-    ]);
+    const sequenceOf = (e: string) => [
+      `GET /v1/dids/${e}`, 'POST /v1/dids', 'POST /v1/tx/broadcast', `GET /v1/dids/${e}`, `GET /v1/dids/${e}`,
+      `GET /v1/trust-registry/issuers/${e}`, 'POST /v1/trust-registry/issuers', 'POST /v1/tx/broadcast',
+      `GET /v1/trust-registry/issuers/${e}`, `GET /v1/trust-registry/issuers/${e}`, `GET /v1/trust-registry/issuers/${e}`
+    ];
+    const productDids = DID_PRODUCT_ORGS.map(([org]) => (JSON.parse(readFileSync(join(keys, 'orgs', org, 'did.json'), 'utf8')) as { did: string }).did);
+
+    // The school first, then the three product organisations, each the same way.
+    assert.deepEqual(firstRequests, [enc, ...productDids.map(encodeURIComponent)].flatMap(sequenceOf));
+    // Each product organisation is recognised for exactly its own stage's type, under the name of hosted-issuers.ts.
+    for (const [i, [, congDoan, name]] of DID_PRODUCT_ORGS.entries()) {
+      assert.deepEqual(stub.trust.get(productDids[i]!), {
+        issuerDid: productDids[i], displayName: name, recognition: 'recognized', reason: null, scopes: ['supply-chain'], vcTypes: [productStageVct(congDoan)], accreditedBy: ACCREDITOR.address
+      });
+      assert.match(firstRun.out, new RegExp(`the trust registry says: recognised for product events of stage ${congDoan}`));
+    }
+    assert.equal(new Set([registered, ...productDids]).size, 4, 'four keys, four DIDs');
 
     // Addresses only: no key, no mnemonic word sequence, no accreditor key.
     const mnemonic = readFileSync(accountPath, 'utf8').trim();
@@ -248,7 +276,8 @@ describe('npm run certnet:register', () => {
     const cases: Array<[string, (a: Record<string, unknown>) => unknown, RegExp]> = [
       ['an amino-style message', (a) => ({ ...a, messages: [{ type: 'certnet/MsgCreateDid', value: { signer: a.signerAddress } }] }), /not in protobuf-Any JSON form.*CertNet's protobuf message definitions/],
       ['a JSON value', (a) => ({ ...a, messages: [{ ...firstMessage(a), value: { signer: a.signerAddress } }] }), /not in protobuf-Any JSON form/],
-      ['an @type message', (a) => ({ ...a, messages: [{ '@type': firstMessage(a).typeUrl, signer: a.signerAddress }] }), /not in protobuf-Any JSON form/],
+      // The @type JSON form is signed for CertNet's own message types since the testnet signer (certnet-signer.ts); the stub's is not one.
+      ['an @type message', (a) => ({ ...a, messages: [{ '@type': firstMessage(a).typeUrl, signer: a.signerAddress }] }), /has @type "\/stub\.certnet\.did\.v1\.MsgCreateDid", which this signer has no field numbers for/],
       ['another signerAddress', (a) => ({ ...a, signerAddress: ACCREDITOR.address }), /signerAddress is not this account/],
       ['mode', (a) => ({ ...a, mode: 'custodial' }), /mode is not non_custodial/],
       ['no message', (a) => ({ ...a, messages: [] }), /no message/],
@@ -741,6 +770,12 @@ describe('start-up check of the DID issuer', () => {
     copyFileSync(join(didFiles(keys), 'did.key.pem'), join(didFiles(dir), 'did.key.pem'));
     chmodSync(join(didFiles(dir), 'did.key.pem'), 0o600);
     writeFileSync(join(didFiles(dir), 'did.json'), JSON.stringify({ did: 'did:certnet:testnet:abc', kid: 'did:certnet:testnet:abc#key-1' }));
+    // The product organisations' files as registered: only the school's names another network.
+    for (const [org] of DID_PRODUCT_ORGS) {
+      mkdirSync(join(dir, 'orgs', org), { mode: 0o700 });
+      for (const f of ['did.key.pem', 'did.json']) copyFileSync(join(keys, 'orgs', org, f), join(dir, 'orgs', org, f));
+      chmodSync(join(dir, 'orgs', org, 'did.key.pem'), 0o600);
+    }
 
     // The PKI provider alone (as in vc-org-keys.test.ts).
     const env: Record<string, string> = { IDENTRA_KEYS_DIR: dir, IDENTRA_PUBLIC_BASE_URL: ORIGIN, NODE_ENV: 'development', ...DPKI_ENV };
@@ -1130,4 +1165,152 @@ describe('the DID issuer truong-mau-certnet and the hosted verifier', () => {
     assert.equal(health.services.statusLists.status, 'up');
     assert.equal(stub.requests.length, seen);
   });
+});
+
+describe('DID product organisations (ADR-0020 addendum)', () => {
+  const GTIN = '09520123456788';
+  const SCRIPT_PRODUCT = join(__dirname, '../src/scripts/demo-provision-product.js');
+  // Asynchronously, like register(): the stub gateway the store asks lives in this process.
+  const provision = async () => {
+    const child = spawn(process.execPath, [SCRIPT_PRODUCT], { env: { ...process.env, IDENTRA_KEYS_DIR: keys, ...DPKI_ENV, DEMO_PRODUCT_PROVISION: 'yes' } });
+    let out = '';
+
+    child.stdout.on('data', (d: Buffer) => (out += d.toString()));
+    child.stderr.on('data', (d: Buffer) => (out += d.toString()));
+
+    const code = await new Promise((resolve) => child.on('close', resolve));
+
+    assert.equal(code, 0, out);
+
+    return out;
+  };
+  const didOf = (org: string) => (JSON.parse(readFileSync(join(keys, 'orgs', org, 'did.json'), 'utf8')) as { did: string }).did;
+  const rows = (serial: string) => app.get(PrismaService).productEvent.findMany({ where: { gtin: GTIN, serial }, orderBy: { seq: 'asc' } });
+  /** The public page's verifier (sdk-client), on the DID path through the stub gateway unless `dpki` is false. */
+  const load = (serial: string, dpki = true) => {
+    const fetch = createMappedFetch(nodeFetch, { [GATEWAY]: stub.url });
+    const clock = { now: () => new Date() };
+
+    return createProductVerifier({
+      apiBaseUrl: LOCAL,
+      rootCertificates: [derOf(join(keys, 'root.cert.pem'))],
+      ...(dpki
+        ? { dpki: { resolver: createCertNetDidResolver({ gatewayUrl: GATEWAY, network: NETWORK, fetch, clock }), trustRegistry: createCertNetTrustRegistry({ gatewayUrl: GATEWAY, network: NETWORK, fetch }) } }
+        : {})
+    }).load(GTIN, serial);
+  };
+  let firstOut = '';
+  let secondOut = '';
+  let tamperedAfterFirst = '';
+
+  before(async () => {
+    firstOut = await provision();
+    tamperedAfterFirst = (await rows('SN-2026-100004'))[1]!.compact;
+    secondOut = await provision();
+  });
+
+  it('demo:provision-product makes the four DID samples beside the X.509 one, idempotently, each stage signed by its own -certnet organisation', async () => {
+    const orgs = DID_PRODUCT_ORGS.map(([org]) => org);
+
+    for (const [serial, n] of [['SN-2026-100001', 3], ['SN-2026-100002', 2], ['SN-2026-100003', 3], ['SN-2026-100004', 3]] as const) {
+      const stored = await rows(serial);
+
+      assert.deepEqual(stored.map((r) => [r.issuerName, r.congDoan]), DID_PRODUCT_ORGS.slice(0, n).map(([org, congDoan]) => [org, congDoan]), serial);
+      assert.ok(stored.every((r, i) => JSON.parse(Buffer.from(r.compact.split('.')[1]!, 'base64url').toString()).iss === didOf(orgs[i]!)), serial);
+    }
+
+    assert.deepEqual((await rows('SN-2026-000001')).map((r) => r.issuerName), ['nha-san-xuat', 'kiem-dinh', 'phan-phoi'], 'the X.509 sample as before');
+    assert.deepEqual((await rows('SN-2026-100003')).map((r) => r.status), ['valid', 'revoked', 'valid']);
+    assert.match(firstOut, /SN-2026-100004 kiem_dinh record changed after signing \(one character\)/);
+    // The second run stores nothing, repeats the revocation harmlessly and leaves the changed record as it is.
+    assert.doesNotMatch(secondOut, /stored as seq/);
+    assert.match(secondOut, /SN-2026-100004 phan_phoi already stored/);
+    assert.match(secondOut, /SN-2026-100004 kiem_dinh already changed after signing/);
+    assert.equal((await rows('SN-2026-100004'))[1]!.compact, tamperedAfterFirst);
+  });
+
+  it('the public page verifier on the DID path: complete, in progress, revoked and changed-after-signing as the X.509 samples; the X.509 sample unchanged; without the DID path nothing passes', async () => {
+    const complete = await load('SN-2026-100001');
+
+    assert.equal(complete.result?.state, 'verified', JSON.stringify(complete.result?.events.map((e) => e.checks.filter((c) => !c.ok))));
+    assert.deepEqual(
+      complete.result!.events.map((e) => [e.didEvent?.congDoan, e.didEvent?.issuerDid, e.didEvent?.issuerDisplayName]),
+      DID_PRODUCT_ORGS.map(([org, congDoan, name]) => [congDoan, didOf(org), name])
+    );
+
+    const inProgress = await load('SN-2026-100002');
+
+    assert.deepEqual([inProgress.result?.state, inProgress.result?.missingStages], ['in_progress', ['phan_phoi']]);
+
+    const revoked = await load('SN-2026-100003');
+
+    assert.deepEqual([revoked.result?.state, revoked.result?.code, revoked.result?.events.map((e) => e.ok)], ['failed', 'REVOKED', [true, false, true]]);
+
+    const changed = await load('SN-2026-100004');
+
+    assert.deepEqual([changed.result?.state, changed.result?.code], ['failed', 'SIGNATURE_INVALID']);
+    assert.equal(changed.result!.events[1]!.didEvent, undefined, 'the changed record is not shown');
+
+    assert.equal((await load('SN-2026-000001')).result?.state, 'verified');
+    assert.equal((await load('SN-2026-100001', false)).result?.code, 'DID_RESOLUTION_FAILED');
+  });
+
+  it('CertNet\'s trust registry not answering: the page says failed with TRUST_LIST_UNAVAILABLE (never verified), and the store keeps nothing', async (t) => {
+    const products = app.get(ProductEventsService);
+    // Signed while CertNet answers (appending verifies the stored chain first).
+    const compact = await nextDidEvent('SN-2026-100002', await products.events(GTIN, 'SN-2026-100002'), 'phan-phoi-certnet');
+
+    t.after(() => (stub.mode = 'ok'));
+    stub.mode = 'trust-unavailable';
+
+    const view = await load('SN-2026-100001');
+
+    assert.deepEqual([view.result?.state, view.result?.code], ['failed', 'TRUST_LIST_UNAVAILABLE']);
+
+    await assert.rejects(
+      products.store({ gtin: GTIN, serial: 'SN-2026-100002', compact, actingOrg: null }),
+      (e: { getResponse?: () => { reason?: string } }) => e.getResponse?.()?.reason === 'TRUST_LIST_UNAVAILABLE'
+    );
+    assert.equal((await rows('SN-2026-100002')).length, 2);
+  });
+
+  it('the store refuses a DID organisation signing another stage than its own (the registry recognises it for its stage only)', async () => {
+    const products = app.get(ProductEventsService);
+    const existing = await products.events(GTIN, 'SN-2026-100002');
+
+    for (const org of ['kiem-dinh-certnet', 'nha-san-xuat-certnet']) {
+      await assert.rejects(
+        products.store({ gtin: GTIN, serial: 'SN-2026-100002', compact: await nextDidEvent('SN-2026-100002', existing, org), actingOrg: null }),
+        (e: { getResponse?: () => { reason?: string; index?: number } }) => e.getResponse?.()?.reason === 'ISSUER_NOT_TRUSTED' && e.getResponse?.()?.index === 2,
+        org
+      );
+    }
+
+    assert.equal((await rows('SN-2026-100002')).length, 2);
+    // Its own organisation can.
+    await products.store({ gtin: GTIN, serial: 'SN-2026-100002', compact: await nextDidEvent('SN-2026-100002', existing, 'phan-phoi-certnet'), actingOrg: null });
+    assert.equal((await load('SN-2026-100002')).result?.state, 'verified');
+  });
+
+  /** The next stage of `serial`, signed in-process by DID organisation `org` (whatever its stage). */
+  async function nextDidEvent(serial: string, existing: string[], org: string) {
+    const pki = app.get<Pki>(PKI);
+    const products = app.get(ProductEventsService);
+    const congDoan = (['san_xuat', 'kiem_dinh', 'phan_phoi'] as const)[existing.length]!;
+    const status = await app.get<StatusListService>(STATUS_LIST_SERVICE).allocate(org);
+
+    return appendProductEvent({
+      gtin: GTIN,
+      serial,
+      existing,
+      iss: didOf(org),
+      status,
+      claims: { congDoan, thoiDiem: '2026-11-10T08:15:00Z', diaDiem: 'Kho (TEST)', moTa: 'Bước thử (TEST)' },
+      verify: products.verifyOptions(),
+      signer: (await pki.keyStore.didSigner!(org))!,
+      hasher: pki.hasher,
+      random: pki.random,
+      clock: pki.clock
+    });
+  }
 });

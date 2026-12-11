@@ -26,6 +26,7 @@ import {
   decodeCredentialUnverified,
   parseDigitalLinkPath,
   productEventHash,
+  splitDidUrl,
   type StatusChecker,
   type TrustRegistry
 } from '@identra/sdk-core';
@@ -36,9 +37,9 @@ import { allowAnyOrigin, apiError, HttpResponse, unavailable, V1ErrorFilter } fr
 import { decodeCursor, encodeCursor } from '../demo-portal/demo-portal.controller';
 import { RateLimit, RateLimitFailClosed } from '../common/rate-limit';
 import { PrismaService } from '../infrastructure/prisma/prisma.service';
-import { PRODUCT_ISSUERS } from './hosted-issuers';
+import { isProductIssuer, PRODUCT_ISSUERS } from './hosted-issuers';
 import { orgOfApiKey } from './vc.controllers';
-import { PKI, Pki, STATUS_CHECKER, TRUST_REGISTRY } from './vc.providers';
+import { DPKI, Dpki, PKI, Pki, STATUS_CHECKER, TRUST_REGISTRY } from './vc.providers';
 import { readBearer } from '../demo-portal/portal-sessions';
 
 const STATUS_URI = /^(.+)\/status\/([1-9][0-9]{0,8})$/;
@@ -79,14 +80,51 @@ export class ProductEventsService {
     private readonly prisma: PrismaService,
     @Inject(PKI) private readonly pki: Pki,
     @Inject(TRUST_REGISTRY) private readonly trustRegistry: TrustRegistry,
-    @Inject(STATUS_CHECKER) private readonly statusChecker: StatusChecker
+    @Inject(STATUS_CHECKER) private readonly statusChecker: StatusChecker,
+    @Inject(DPKI) private readonly dpki: Dpki | null
   ) {}
 
-  /** The verification the store and the provisioning use: the server's own lists, in-process. */
+  /**
+   * The verification the store and the provisioning use: the server's own lists, in-process; with
+   * DPKI also the DID path (CertNet for DID-signed events, their lists still from this server).
+   */
   verifyOptions() {
     const { verifier, hasher, chainValidator, clock } = this.pki;
+    const dpki = this.dpki;
 
-    return { verifier, hasher, chainValidator, trustRegistry: this.trustRegistry, statusChecker: this.statusChecker, now: clock.now() };
+    return {
+      verifier,
+      hasher,
+      chainValidator,
+      trustRegistry: this.trustRegistry,
+      statusChecker: dpki ? dpki.statusChecker : this.statusChecker,
+      now: clock.now(),
+      ...(dpki ? { dpki: { resolver: dpki.resolver, trustRegistry: dpki.trustRegistry } } : {})
+    };
+  }
+
+  /**
+   * The `iss` a hosted product organisation signs with: its issuer URI (X.509) or its DID (DID path,
+   * from did.json); null when it cannot sign now.
+   */
+  async issuerId(name: string): Promise<string | null> {
+    const issuer = this.pki.issuers.find((i) => i.name === name);
+
+    if (!issuer || !isProductIssuer(issuer)) return null;
+    if (issuer.identification === 'x509') return this.pki.issuerUri(name);
+
+    const kid = await this.pki.keyStore.didSigner!(name).then((signer) => signer?.kid, () => undefined);
+
+    return splitDidUrl(kid)?.did ?? null;
+  }
+
+  /** The hosted product organisation whose `iss` this is, if any. */
+  private async issuerOf(iss: unknown): Promise<string | null> {
+    for (const issuer of this.pki.issuers.filter(isProductIssuer)) {
+      if (typeof iss === 'string' && iss === (await this.issuerId(issuer.name))) return issuer.name;
+    }
+
+    return null;
   }
 
   /** The stored events of a product, in chain order, exactly as stored (also when tampered with). */
@@ -105,15 +143,15 @@ export class ProductEventsService {
    */
   async store(input: { gtin: string; serial: string; compact: string; actingOrg: string | null }): Promise<{ seq: number; id: string }> {
     const { gtin, serial, compact } = input;
-    let claimedIssuer: string | null = null;
+    let iss: unknown;
 
     try {
-      const iss = decodeCredentialUnverified(compact).payload['iss'];
-
-      claimedIssuer = PRODUCT_ISSUERS.find((name) => iss === this.pki.issuerUri(name)) ?? null;
+      iss = decodeCredentialUnverified(compact).payload['iss'];
     } catch {
-      claimedIssuer = null;
+      iss = undefined;
     }
+
+    const claimedIssuer = await this.issuerOf(iss);
 
     // Who claims to have signed it (verified below): the API key must be that organisation's.
     if (input.actingOrg !== null && claimedIssuer !== null && input.actingOrg !== claimedIssuer) {
@@ -145,6 +183,12 @@ export class ProductEventsService {
       status: { status_list: { uri: string; idx: number } };
     };
     const ref = payload.status.status_list;
+
+    // Each organisation signs its own stage only (also what its trust-list entry or CertNet record says).
+    if (this.pki.issuers.filter(isProductIssuer).find((i) => i.name === claimedIssuer)?.congDoan !== payload.cong_doan) {
+      throw refusal(400, 'ISSUER_NOT_TRUSTED', existing.length, 'This organisation does not sign this stage.');
+    }
+
     const m = STATUS_URI.exec(ref.uri);
     const n = m && m[1] === this.pki.issuerUri(claimedIssuer) ? Number(m[2]) : NaN;
 

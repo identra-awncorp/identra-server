@@ -136,7 +136,14 @@ npm run certnet:register -- recognise   # the accrediting body (test deployments
                                         # CERTNET_ACCREDITOR_KEY_FILE, broadcast, read back; an existing
                                         # record is fine only if it recognises the issuer for diplomas
 npm run certnet:register -- help        # this, and the limits below
+npm run certnet:register -- did nha-san-xuat-certnet   # either step for one organisation only
 ```
+
+Every hosted DID organisation is registered, in order: `truong-mau-certnet` (recognised for
+diplomas) and, for the product demo on the DID path (ADR-0020 addendum), `nha-san-xuat-certnet`,
+`kiem-dinh-certnet`, `phan-phoi-certnet`, each recognised for its own stage's type only
+(`productStageVct`: `https://identra.awncorp.vn/vct/su-kien-vong-doi/v1/cong-doan/<stage>`,
+scope `supply-chain`); `deploy/README.md` has the production steps.
 
 The two steps are separate roles in real life (an issuer registers its DID; an accrediting body
 records the recognition); the demo runs both. Running it again changes nothing and sends no

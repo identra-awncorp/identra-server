@@ -402,7 +402,7 @@ export const vcProviders: Provider[] = [
   {
     // The DID trust path of the hosted verifiers (ADR-0020). Only the resolver and the CertNet trust
     // registry reach the gateway (createGatewayFetch); status lists are still read through the own
-    // fetch, never from another host. The product endpoints keep STATUS_CHECKER (X.509 only).
+    // fetch, never from another host. The product store uses this statusChecker too (ProductEventsService.verifyOptions).
     provide: DPKI,
     inject: [PKI, OWN_FETCH, TRUST_REGISTRY],
     useFactory: (pki: Pki, ownFetch: HttpFetch, trustRegistry: ReturnType<typeof createSignedTrustListRegistry>): Dpki | null => {

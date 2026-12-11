@@ -1,4 +1,4 @@
-// npm run certnet:register [-- did | recognise] — registers the hosted DID issuers (ADR-0020
+// npm run certnet:register [-- did | recognise [<org>]] — registers the hosted DID issuers (ADR-0020
 // decisions 7 and 14, docs/vc-api.md §4) on CertNet through its gateway, contract 0.2.0
 // (non-custodial: every write is Prepare → sign here → POST /v1/tx/broadcast). Run once per
 // environment; idempotent.
@@ -15,10 +15,14 @@
 //              account as controller.
 //   recognise  the accrediting body's step, test deployments only (refused in production and on
 //              mainnet): GET the trust record of the DID in did.json; when there is none, POST
-//              /v1/trust-registry/issuers (displayName, vcTypes [diploma], scopes [education]) signed
-//              by the accreditor's key file CERTNET_ACCREDITOR_KEY_FILE, broadcast, read back. The
-//              record read back decides: recognised for diplomas, or exit 4.
+//              /v1/trust-registry/issuers (displayName, vcTypes, scopes) signed by the accreditor's key
+//              file CERTNET_ACCREDITOR_KEY_FILE, broadcast, read back. vcTypes [diploma], scopes
+//              [education] for a school; for a product organisation exactly its own stage's type
+//              [productStageVct(congDoan)] (ADR-0020 addendum), scopes [supply-chain]. The record read
+//              back decides: recognised for that type, or exit 4.
 //   (none)     both, in that order.
+//   <org>      only this hosted DID organisation (default: every one: truong-mau-certnet,
+//              nha-san-xuat-certnet, kiem-dinh-certnet, phan-phoi-certnet).
 //
 // Account key files hold a BIP-39 English mnemonic (path m/44'/118'/0'/0/0) or 64 hex digits of a
 // secp256k1 key: a regular file, mode 600. An existing account (e.g. a funded one) is used by placing
@@ -33,7 +37,7 @@
 //   - exactly one message, typeUrl `/` + dot-separated lowercase package segments of which one is
 //     exactly `certnet` + `.MsgCreateDid` (did) or `.MsgRegisterIssuer` (recognise);
 //   - its bytes contain, as UTF-8, the DID, the signer address and the key's x and y (did) or the
-//     issuer DID, the display name and the diploma type (recognise), and name no other did:certnet DID;
+//     issuer DID, the display name and the type recognised (recognise), and name no other did:certnet DID;
 //   - gas at most 2,000,000 and at most one fee coin of at most 1,000,000 (MAX_GAS, MAX_FEE_AMOUNT in
 //     certnet-signer.ts: deliberate caps; raise them knowingly if a real network needs more).
 //
@@ -47,7 +51,7 @@
 // 2 the gateway did not answer, refused, answered something else than the contract's success, gave a
 // transaction this script does not sign, or the chain did not accept it (code ≠ 0), or what was written
 // is not readable back in time; 3 the DID document on CertNet does not hold our key or is controlled by
-// another account; 4 the trust registry's record does not recognise the issuer for diplomas (the
+// another account; 4 the trust registry's record does not recognise the issuer for its type (the
 // accrediting body must correct it; nothing is repaired here). Nothing is written locally by a step
 // that does not succeed.
 import { createHash, createPrivateKey, createPublicKey, generateKeyPairSync } from 'node:crypto';
@@ -55,12 +59,12 @@ import { accessSync, constants, lstatSync, mkdirSync, readFileSync, writeFileSyn
 import { isAbsolute, join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 
-import { createCertNetTrustRegistry, isCertNetDid, normalizeEcPublicJwk, VCT, type HttpFetch } from '@identra/sdk-core';
+import { createCertNetTrustRegistry, isCertNetDid, normalizeEcPublicJwk, productStageVct, VCT, type HttpFetch } from '@identra/sdk-core';
 import { createFileKeyStore } from '@identra/sdk-server';
 
 import { certnetConfig, CertNetConfig } from '../config/env.validation';
 import { createGatewayFetch } from '../vc/gateway-fetch';
-import { HOSTED_ISSUERS } from '../vc/hosted-issuers';
+import { HOSTED_ISSUERS, type HostedIssuerEntry } from '../vc/hosted-issuers';
 import { MAX_FEE_AMOUNT, MAX_GAS, newAccountSecret, readAccount, UnsignedTxRefused, type CertNetAccount } from './certnet-signer';
 
 const FRAGMENT = 'key-1';
@@ -385,8 +389,15 @@ async function registerDid(ctx: Context, org: string): Promise<void> {
   }
 }
 
+/** What a hosted DID organisation is recognised for: a school for diplomas, a product organisation for its stage only. */
+function recognitionOf(issuer: Extract<HostedIssuerEntry, { identification: 'did' }>): { vcType: string; scopes: string[]; what: string } {
+  if (issuer.kind === 'product') return { vcType: productStageVct(issuer.congDoan)!, scopes: ['supply-chain'], what: `product events of stage ${issuer.congDoan}` };
+
+  return { vcType: VCT.diploma, scopes: ['education'], what: 'diplomas' };
+}
+
 /** Step (c) for one organisation. */
-async function recognise(ctx: Context, org: string, displayName: string): Promise<void> {
+async function recognise(ctx: Context, org: string, displayName: string, { vcType, scopes, what }: ReturnType<typeof recognitionOf>): Promise<void> {
   const label = `orgs/${org}/did.json`;
   const dir = join(ctx.keysDir, 'orgs', org);
   let did: unknown;
@@ -405,7 +416,7 @@ async function recognise(ctx: Context, org: string, displayName: string): Promis
 
   if (!isCertNetDid(did, ctx.certnet.network)) throw new Stop(`${label}: did is not a did:certnet DID of ${ctx.certnet.network}`, 1);
 
-  const recordPath = `/v1/trust-registry/issuers/${encodeURIComponent(did)}?vcType=${encodeURIComponent(VCT.diploma)}`;
+  const recordPath = `/v1/trust-registry/issuers/${encodeURIComponent(did)}?vcType=${encodeURIComponent(vcType)}`;
   const existing = await request(ctx, 'GET', recordPath);
   let outcome: string;
 
@@ -417,7 +428,7 @@ async function recognise(ctx: Context, org: string, displayName: string): Promis
     const accreditor = accountOf(keyFile, 'CERTNET_ACCREDITOR_KEY_FILE');
 
     console.log(`certnet:register: ${org}: recording the recognition of ${did}, signed by ${accreditor.address}`);
-    await writeTx(ctx, accreditor, '/v1/trust-registry/issuers', { issuerDid: did, displayName, vcTypes: [VCT.diploma], scopes: ['education'] }, 'record issuers in the trust registry', 'MsgRegisterIssuer', [did, displayName, VCT.diploma], did);
+    await writeTx(ctx, accreditor, '/v1/trust-registry/issuers', { issuerDid: did, displayName, vcTypes: [vcType], scopes }, 'record issuers in the trust registry', 'MsgRegisterIssuer', [did, displayName, vcType], did);
     await readBack(ctx, recordPath);
     outcome = 'recognised';
   } else if (existing.status === 200) {
@@ -426,32 +437,35 @@ async function recognise(ctx: Context, org: string, displayName: string): Promis
     throw new Stop(`GET ${recordPath}: answered HTTP ${existing.status}${codeOf(existing.json) ? ` ${codeOf(existing.json)}` : ''}; nothing sent`, 2);
   }
 
-  // Read back as a verifier does (recognised, diploma type held, within its dates): an existing record
+  // Read back as a verifier does (recognised, this type held, within its dates): an existing record
   // may reject the issuer or lack the type, and the operator must not think it ready.
   let trust: Awaited<ReturnType<ReturnType<typeof createCertNetTrustRegistry>['lookupIssuer']>>;
 
   try {
-    trust = await createCertNetTrustRegistry({ gatewayUrl: ctx.certnet.gatewayUrl, network: ctx.certnet.network, fetch: ctx.fetch }).lookupIssuer(did, VCT.diploma, new Date());
+    trust = await createCertNetTrustRegistry({ gatewayUrl: ctx.certnet.gatewayUrl, network: ctx.certnet.network, fetch: ctx.fetch }).lookupIssuer(did, vcType, new Date());
   } catch {
     throw new Stop(`${did}: ${outcome}, but the trust registry could not be read back (gateway error)`, 2);
   }
 
   if (!trust.trusted) {
     throw new Stop(
-      `${did}: ${outcome}, but the trust registry says: NOT recognised for diplomas (${trust.detail}); verifiers will refuse its documents. The accrediting body must correct the record (recognition "recognized", vcTypes holding ${VCT.diploma})`,
+      `${did}: ${outcome}, but the trust registry says: NOT recognised for ${what} (${trust.detail}); verifiers will refuse its documents. The accrediting body must correct the record (recognition "recognized", vcTypes holding ${vcType})`,
       4
     );
   }
 
   const name = trust.displayName ? `, shown as ${JSON.stringify(trust.displayName)} beside the DID` : ', without a usable display name (verifiers show the DID only)';
 
-  console.log(`certnet:register: ${org}: ${did}: ${outcome}; the trust registry says: recognised for diplomas${name}`);
+  console.log(`certnet:register: ${org}: ${did}: ${outcome}; the trust registry says: recognised for ${what}${name}`);
 }
 
-const HELP = `usage: npm run certnet:register [-- did | recognise | help]
-  did        create the DID of truong-mau-certnet on CertNet (contract 0.2.0: Prepare, sign here, broadcast, read back)
-  recognise  record it in the trust registry for diplomas (test deployments only), signed by CERTNET_ACCREDITOR_KEY_FILE
+const DID_ORGS: readonly string[] = HOSTED_ISSUERS.filter((i) => i.identification === 'did').map((i) => i.name);
+const HELP = `usage: npm run certnet:register [-- did | recognise [<org>] | help]
+  did        create the DID of each hosted DID organisation on CertNet (contract 0.2.0: Prepare, sign here, broadcast, read back)
+  recognise  record it in the trust registry (test deployments only), signed by CERTNET_ACCREDITOR_KEY_FILE: a school
+             for diplomas, a product organisation for its own stage's type only (<product event vct>/cong-doan/<stage>)
   (none)     both
+  <org>      only this organisation, one of: ${DID_ORGS.join(', ')} (default: all)
 Environment: IDENTRA_KEYS_DIR, CERTNET_GATEWAY_URL, CERTNET_NETWORK, CERTNET_GATEWAY_LOCAL_URL (not in production),
   CERTNET_CHAIN_ID (required to sign: the only chain id signed for),
   CERTNET_ACCREDITOR_KEY_FILE (recognise, when the record is to be written).
@@ -462,7 +476,7 @@ Only messages in protobuf-Any JSON form { typeUrl, value: base64 } are signed: c
 Only what was asked for is signed, anything else stops (exit 2), nothing signed: chainId = CERTNET_CHAIN_ID; exactly one
   message, typeUrl /<lowercase package with a segment exactly "certnet">.MsgCreateDid (did) or .MsgRegisterIssuer
   (recognise), its bytes holding the DID, signer address and key x/y (did) or the issuer DID, display name and
-  diploma type (recognise) and naming no other did:certnet DID; gas <= ${MAX_GAS}
+  type recognised (recognise) and naming no other did:certnet DID; gas <= ${MAX_GAS}
   and at most one fee coin of amount <= ${MAX_FEE_AMOUNT} (deliberate caps in certnet-signer.ts).`;
 
 async function main(): Promise<void> {
@@ -470,7 +484,9 @@ async function main(): Promise<void> {
   const keysDir = process.env.IDENTRA_KEYS_DIR;
 
   if (step === 'help' && process.argv.length === 3) return void console.log(HELP);
-  if (!['all', 'did', 'recognise'].includes(step) || process.argv.length > 3) throw new Stop(HELP, 1);
+  const only = process.argv[3];
+
+  if (!['all', 'did', 'recognise'].includes(step) || process.argv.length > 4 || (only !== undefined && !DID_ORGS.includes(only))) throw new Stop(HELP, 1);
   if (!keysDir || !isAbsolute(keysDir)) throw new Stop('set IDENTRA_KEYS_DIR (an absolute path)', 1);
 
   let certnet: CertNetConfig | null;
@@ -497,9 +513,9 @@ async function main(): Promise<void> {
   };
 
   for (const issuer of HOSTED_ISSUERS) {
-    if (issuer.identification !== 'did') continue;
+    if (issuer.identification !== 'did' || (only !== undefined && issuer.name !== only)) continue;
     if (step !== 'recognise') await registerDid(ctx, issuer.name);
-    if (step !== 'did') await recognise(ctx, issuer.name, issuer.display.vi);
+    if (step !== 'did') await recognise(ctx, issuer.name, issuer.display.vi, recognitionOf(issuer));
   }
 }
 

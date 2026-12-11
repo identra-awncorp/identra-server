@@ -31,7 +31,10 @@ Sample organisations (all operated by Identra, certificates carry "DEMO"):
 `truong-mau` (issuer of diplomas), `nha-san-xuat`, `kiem-dinh`, `phan-phoi`
 (issuers of product events), `nha-tuyen-dung-mau` (verifier). With DPKI configured
 (section 4) also `truong-mau-certnet`, an issuer of diplomas identified by a DID instead of a
-certificate.
+certificate, and `nha-san-xuat-certnet`, `kiem-dinh-certnet`, `phan-phoi-certnet`, the product
+issuers on the DID path (`iss` their DID, each recognised by CertNet's trust registry for its own
+stage's type only, ADR-0020 addendum; the store checks DID-signed events through CertNet and a chain
+never mixes the two paths).
 
 ## 2. Conventions
 

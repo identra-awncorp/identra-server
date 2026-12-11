@@ -29,9 +29,34 @@ export const HOSTED_ISSUERS = [
     display: { vi: 'Trường Mẫu CertNet (DEMO)', en: 'Sample University on CertNet (DEMO)' },
     credentials: ['bang-tot-nghiep-v1']
   },
-  { name: 'nha-san-xuat', kind: 'product', identification: 'x509' },
-  { name: 'kiem-dinh', kind: 'product', identification: 'x509' },
-  { name: 'phan-phoi', kind: 'product', identification: 'x509' }
+  // `congDoan`: the one stage each product organisation signs. X.509: its trust-list entry's cong_doan
+  // says so; DID: its CertNet trust registry record holds productStageVct(congDoan) only (ADR-0020
+  // addendum; written by `certnet:register -- recognise` on test networks). The store checks it too.
+  { name: 'nha-san-xuat', kind: 'product', identification: 'x509', congDoan: 'san_xuat' },
+  { name: 'kiem-dinh', kind: 'product', identification: 'x509', congDoan: 'kiem_dinh' },
+  { name: 'phan-phoi', kind: 'product', identification: 'x509', congDoan: 'phan_phoi' },
+  // The same three on the DID path, only with DPKI; `display.vi` is the name `recognise` writes.
+  {
+    name: 'nha-san-xuat-certnet',
+    kind: 'product',
+    identification: 'did',
+    congDoan: 'san_xuat',
+    display: { vi: 'Công ty Sản xuất Mẫu CertNet (DEMO)', en: 'Sample Manufacturer on CertNet (DEMO)' }
+  },
+  {
+    name: 'kiem-dinh-certnet',
+    kind: 'product',
+    identification: 'did',
+    congDoan: 'kiem_dinh',
+    display: { vi: 'Trung tâm Kiểm định Mẫu CertNet (DEMO)', en: 'Sample Inspection Centre on CertNet (DEMO)' }
+  },
+  {
+    name: 'phan-phoi-certnet',
+    kind: 'product',
+    identification: 'did',
+    congDoan: 'phan_phoi',
+    display: { vi: 'Công ty Phân phối Mẫu CertNet (DEMO)', en: 'Sample Distributor on CertNet (DEMO)' }
+  }
 ] as const;
 
 export type HostedIssuerEntry = (typeof HOSTED_ISSUERS)[number];
@@ -44,6 +69,8 @@ export const hostedIssuers = (dpki: boolean): readonly HostedIssuerEntry[] =>
 export const isOpenId4Vci = (issuer: HostedIssuerEntry): issuer is OpenId4VciIssuer => issuer.kind === 'openid4vci';
 export const isDidIssuer = (name: string) => HOSTED_ISSUERS.some((issuer) => issuer.name === name && issuer.identification === 'did');
 export const PRODUCT_ISSUERS: readonly string[] = HOSTED_ISSUERS.filter((issuer) => issuer.kind === 'product').map((i) => i.name);
+export type ProductIssuer = Extract<HostedIssuerEntry, { kind: 'product' }>;
+export const isProductIssuer = (issuer: HostedIssuerEntry): issuer is ProductIssuer => issuer.kind === 'product';
 
 /**
  * The OpenID4VP verifiers this server hosts (docs/vc-api.md §6). A second verifier is one more

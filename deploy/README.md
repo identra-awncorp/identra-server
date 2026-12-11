@@ -150,6 +150,71 @@ as a recognised school there, is whoever runs it, and a verifier reading it woul
 diplomas. `demo:provision` then also needs `DEMO_PORTAL_REGISTRAR_PASSWORD_CERTNET`, the second
 school's registrar password (private, at least 20 characters, different from the other two). A deployment that ran `demo:provision` with CertNet configured before this variable existed keeps the second school's registrar on the first school's password until `demo:provision` runs again.
 
+### DID product issuers (DPKI, `nha-san-xuat-certnet`, `kiem-dinh-certnet`, `phan-phoi-certnet`)
+
+The product demo on the DID path (ADR-0020 addendum on product events). Like `truong-mau-certnet`
+they exist only with DPKI on, and then they are hosted organisations like any other: **production
+refuses to start until all three have `did.key.pem` and `did.json`**. So with DPKI on, do steps 1-4
+below BEFORE deploying an image that has them (otherwise the api restarts in a loop naming the
+missing files; roll back or remove the two CERTNET lines to get out). Each signs exactly one stage:
+`nha-san-xuat-certnet` san_xuat, `kiem-dinh-certnet` kiem_dinh, `phan-phoi-certnet` phan_phoi
+(`src/vc/hosted-issuers.ts`); a verifier accepts an event only when CertNet's trust registry
+recognises the signer's DID for that stage's type, never for `VCT.productEvent` itself:
+
+| Organisation | vcType of its trust registry record (exactly this one) |
+|---|---|
+| `nha-san-xuat-certnet` | `https://identra.awncorp.vn/vct/su-kien-vong-doi/v1/cong-doan/san_xuat` |
+| `kiem-dinh-certnet` | `https://identra.awncorp.vn/vct/su-kien-vong-doi/v1/cong-doan/kiem_dinh` |
+| `phan-phoi-certnet` | `https://identra.awncorp.vn/vct/su-kien-vong-doi/v1/cong-doan/phan_phoi` |
+
+Their status lists (revocation) are served by this server and signed with each DID key, like the
+school's. API keys (`IDENTRA_ORG_API_KEY_HASHES`) are optional: the samples are signed in-process.
+
+1. Folders, owned by the container user (the key directory is mounted read-only into the api, so
+   the registration runs in a one-off container with it writable):
+
+   ```bash
+   for org in nha-san-xuat-certnet kiem-dinh-certnet phan-phoi-certnet; do
+     sudo install -d -m 700 -o 10001 -g 10001 /etc/identra/keys/orgs/$org
+   done
+   ```
+
+2. The DID of each (the issuer's step; writes `did.key.pem` and `certnet-account.key`, mode 600,
+   then `did.json` once the DID is on CertNet). To pay the fee, either put an already funded
+   account's mnemonic in `orgs/<org>/certnet-account.key` (mode 600, owner 10001) before this run,
+   or run it once, fund the `certnet1…` address it prints (an unfunded account makes the gateway
+   or the chain refuse the transaction; nothing local is written then), and run it again (keys are
+   never generated twice):
+
+   ```bash
+   for org in nha-san-xuat-certnet kiem-dinh-certnet phan-phoi-certnet; do
+     $C run --rm -v /etc/identra/keys:/keys-rw -e IDENTRA_KEYS_DIR=/keys-rw -e CERTNET_CHAIN_ID=<testnet chain id> \
+       api node dist/src/scripts/certnet-register.js did $org
+   done
+   ```
+
+   Each prints `registered did:certnet:testnet:<id>`; keep the three DIDs (the e2e production
+   smoke and the website note need them). Back up `certnet-account.key` like the DID key (it
+   controls the DID). The permission commands of "Keys" chmod every file not named `*.key.pem` to
+   644: keep `certnet-account.key` at 600 afterwards (`sudo chmod 600 /etc/identra/keys/orgs/*/certnet-account.key`).
+3. Recognition (the accrediting body's act; `certnet:register -- recognise` is refused in
+   production): the accrediting body registers each DID in the trust registry with
+   `displayName` the organisation's `display.vi` (`Công ty Sản xuất Mẫu CertNet (DEMO)`, `Trung tâm
+   Kiểm định Mẫu CertNet (DEMO)`, `Công ty Phân phối Mẫu CertNet (DEMO)`), `vcTypes` exactly the one
+   type of the table above (e.g. CertNet's CLI `--vc-types <that type>`, one per DID; never two
+   stages, never the bare product event type), and a scope it is allowed to record. Check each
+   from anywhere: `curl -s "https://api-certnet.awncorp.vn/v1/trust-registry/issuers/<did>?vcType=<type>"`
+   says `"recognition":"recognized"` with that type in `vcTypes`.
+4. Deploy (Deploy, steps 1-6); the log says `Loaded the keys of 9 of 9 hosted organisations`.
+5. The samples: the provisioning command of Deploy step 7 (`demo-provision-product.js`, any
+   serial) also makes sure of the four DID samples while DPKI is on, same GTIN 09520123456788:
+   `SN-2026-100001` three stages, `SN-2026-100002` two stages, `SN-2026-100003` three stages with
+   the inspection event revoked, `SN-2026-100004` three stages with the stored inspection record
+   changed in one character after signing (the tamper demo; the X.509 counterpart was done by hand).
+   It asks CertNet (read only) while storing each event, so CertNet must be up; rerunning it changes
+   nothing. Check `https://identra.awncorp.vn/01/09520123456788/21/SN-2026-100001` on a website
+   built with CertNet.
+
 The key directory must not contain CA keys: the server refuses to start when it finds a `ca/`
 directory or a `ca.key.pem` anywhere under it (ADR-0015 §2, ADR-0016 §6).
 
@@ -222,7 +287,8 @@ the admin only, since whatever is in it can end up in the image):
 5. Wait for health: `$C ps` shows `api` as `healthy` (the healthcheck reads `/v1/health`: `503`
    when Postgres or Redis is down), and `curl -s http://127.0.0.1:4000/v1/health` says
    `"status":"ok"` with `"build":{"server":"<sha7>","sdk":"<sha7>"}`. Check `$C logs api` for
-   `Loaded the keys of 5 of 5 hosted organisations` and `Verifier nha-tuyen-dung-mau is ready`.
+   `Loaded the keys of 5 of 5 hosted organisations` (with DPKI on `9 of 9`: the school and the
+   three product organisations on CertNet too) and `Verifier nha-tuyen-dung-mau is ready`.
 6. Keep the tag: `echo "$IDENTRA_IMAGE_TAG" >> /srv/awncorp/identra-api/DEPLOYED` (the rollback list).
 7. First time (and to reset the demo passwords), the sample data. Type the passwords, so they
    stay out of the shell history and the process list. Generate the registrar's on the admin
@@ -235,7 +301,8 @@ the admin only, since whatever is in it can end up in the image):
    export DEMO_PORTAL_PASSWORD DEMO_PORTAL_REGISTRAR_PASSWORD
    $C run --rm -e DEMO_PORTAL_PASSWORD -e DEMO_PORTAL_REGISTRAR_PASSWORD api node dist/src/scripts/demo-provision.js
    unset DEMO_PORTAL_PASSWORD DEMO_PORTAL_REGISTRAR_PASSWORD
-   # the sample product chain (idempotent), and a second product with two stages only
+   # the sample product chain (idempotent), and a second product with two stages only;
+   # with DPKI on, each run also makes sure of the four DID samples SN-2026-100001..4 (see "DID product issuers")
    $C run --rm -e DEMO_PRODUCT_PROVISION=yes api node dist/src/scripts/demo-provision-product.js
    $C run --rm -e DEMO_PRODUCT_PROVISION=yes -e DEMO_PRODUCT_SERIAL=SN-2026-000002 -e DEMO_PRODUCT_STAGES=2 \
      api node dist/src/scripts/demo-provision-product.js
