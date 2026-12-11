@@ -155,7 +155,7 @@ async function main(): Promise<void> {
           existing,
           iss,
           // The SDK's AppendProductEventInput still types only { uri, idx }; issueProductEvent takes either form.
-          status: status as { uri: string; idx: number },
+          status,
           claims: { congDoan, thoiDiem: stage.thoiDiem, diaDiem: stage.diaDiem, moTa: stage.moTa },
           verify: products.verifyOptions(),
           signer,
