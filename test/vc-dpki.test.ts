@@ -639,6 +639,36 @@ describe('npm run certnet:register -- recognise: the accreditor, test deployment
     }
   });
 
+  it('a product organisation\'s existing record must hold exactly its own stage type: another type beside it exits 4, nothing is written', async (t) => {
+    const [org, congDoan] = DID_PRODUCT_ORGS[0];
+    const stage = productStageVct(congDoan)!;
+    const orgDid = (JSON.parse(readFileSync(join(keys, 'orgs', org, 'did.json'), 'utf8')) as { did: string }).did;
+    const original = stub.trust.get(orgDid)!;
+
+    t.after(() => stub.trust.set(orgDid, original));
+
+    const cases: Array<[string, string[], number, RegExp]> = [
+      ['its stage type and the diploma type', [stage, VCT.diploma], 4, /holds vcTypes .*not exactly/],
+      ['its stage type and another stage', [stage, productStageVct('kiem_dinh')!], 4, /holds vcTypes .*not exactly/],
+      ['its stage type twice', [stage, stage], 4, /holds vcTypes .*not exactly/],
+      ['exactly its stage type', [stage], 0, /already in the trust registry; the trust registry says: recognised for product events of stage san_xuat/]
+    ];
+
+    for (const [name, vcTypes, code, message] of cases) {
+      stub.trust.set(orgDid, { ...original, vcTypes });
+      const d = keysCopy(`recognise-product-${n++}`);
+
+      mkdirSync(join(d, 'orgs', org), { recursive: true, mode: 0o700 });
+      writeFileSync(join(d, 'orgs', org, 'did.json'), JSON.stringify({ did: orgDid }));
+      const seen = stub.requests.length;
+      const r = await register({ IDENTRA_KEYS_DIR: d }, 'recognise', org);
+
+      assert.equal(r.code, code, `${name}: ${r.out}`);
+      assert.match(r.out, message, name);
+      assert.equal(sentWrite(seen), false, `${name}: nothing written`);
+    }
+  });
+
   it('an organisation directory writable by group or others, or a symbolic link, is refused locally: exit 1, nothing sent', async () => {
     const prepare: Array<[string, (d: string) => void, RegExp]> = [
       ['writable by group', (d) => chmodSync(didFiles(d), 0o770), /writable by group or others/],

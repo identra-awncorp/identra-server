@@ -390,14 +390,14 @@ async function registerDid(ctx: Context, org: string): Promise<void> {
 }
 
 /** What a hosted DID organisation is recognised for: a school for diplomas, a product organisation for its stage only. */
-function recognitionOf(issuer: Extract<HostedIssuerEntry, { identification: 'did' }>): { vcType: string; scopes: string[]; what: string } {
-  if (issuer.kind === 'product') return { vcType: productStageVct(issuer.congDoan)!, scopes: ['supply-chain'], what: `product events of stage ${issuer.congDoan}` };
+function recognitionOf(issuer: Extract<HostedIssuerEntry, { identification: 'did' }>): { vcType: string; scopes: string[]; what: string; onlyThisType: boolean } {
+  if (issuer.kind === 'product') return { vcType: productStageVct(issuer.congDoan)!, scopes: ['supply-chain'], what: `product events of stage ${issuer.congDoan}`, onlyThisType: true };
 
-  return { vcType: VCT.diploma, scopes: ['education'], what: 'diplomas' };
+  return { vcType: VCT.diploma, scopes: ['education'], what: 'diplomas', onlyThisType: false };
 }
 
 /** Step (c) for one organisation. */
-async function recognise(ctx: Context, org: string, displayName: string, { vcType, scopes, what }: ReturnType<typeof recognitionOf>): Promise<void> {
+async function recognise(ctx: Context, org: string, displayName: string, { vcType, scopes, what, onlyThisType }: ReturnType<typeof recognitionOf>): Promise<void> {
   const label = `orgs/${org}/did.json`;
   const dir = join(ctx.keysDir, 'orgs', org);
   let did: unknown;
@@ -450,6 +450,17 @@ async function recognise(ctx: Context, org: string, displayName: string, { vcTyp
   if (!trust.trusted) {
     throw new Stop(
       `${did}: ${outcome}, but the trust registry says: NOT recognised for ${what} (${trust.detail}); verifiers will refuse its documents. The accrediting body must correct the record (recognition "recognized", vcTypes holding ${vcType})`,
+      4
+    );
+  }
+
+  // A product organisation is recognised for its own stage's type and nothing else (a record that also
+  // holds another type would let it sign other stages): an existing record must say exactly that.
+  const types = (existing.json as { vcTypes?: unknown } | null)?.vcTypes;
+
+  if (onlyThisType && existing.status === 200 && !(Array.isArray(types) && types.length === 1 && types[0] === vcType)) {
+    throw new Stop(
+      `${did}: ${outcome}, but its record holds vcTypes ${JSON.stringify(types)}, not exactly [${JSON.stringify(vcType)}] (${what} only); the accrediting body must correct the record`,
       4
     );
   }
