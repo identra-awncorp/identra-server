@@ -44,7 +44,7 @@
 //   - chainId equal to CERTNET_CHAIN_ID (required before anything is signed; exit 1 without it);
 //   - exactly one message, typeUrl `/` + dot-separated lowercase package segments of which one is
 //     exactly `certnet` + `.MsgCreateDid` (did), `.MsgRegisterIssuer` (recognise) or
-//     `.MsgCreateStatusList` (status-list; its `@type` form is refused until its field numbers are known);
+//     `.MsgCreateStatusList` (status-list; in `@type` form its list id and size are pinned);
 //   - its bytes contain, as UTF-8, the DID, the signer address and the key's x and y (did), the
 //     issuer DID, the display name and the type recognised (recognise), or the signer address and the
 //     list id (status-list), and name no other did:certnet DID than the one meant (did, recognise);
@@ -254,7 +254,8 @@ async function writeTx(
   message: string,
   contains: string[],
   did?: string,
-  exactJson?: Record<string, string | number>
+  exactJson?: Record<string, string | number>,
+  fields?: Record<string, string>
 ): Promise<void> {
   if (!ctx.chainId) throw new Stop('set CERTNET_CHAIN_ID (the chain id of the CertNet network) before anything is signed; nothing was sent', 1);
 
@@ -265,7 +266,7 @@ async function writeTx(
   let txBytes: string;
 
   try {
-    txBytes = account.signTx(prepared.json, { chainId: ctx.chainId, message, contains, ...(did === undefined ? {} : { did }), ...(exactJson ? { exactJson } : {}) });
+    txBytes = account.signTx(prepared.json, { chainId: ctx.chainId, message, contains, ...(did === undefined ? {} : { did }), ...(exactJson ? { exactJson } : {}), ...(fields ? { fields } : {}) });
   } catch (error) {
     if (error instanceof UnsignedTxRefused) throw new Stop(`POST ${path}: the gateway's transaction is not signed: ${error.message}; nothing was sent`, 2);
     throw error;
@@ -536,7 +537,7 @@ async function statusList(ctx: Context, org: string, n: number): Promise<void> {
     signer: account.address,
     statusListId: id,
     maxIndex: STATUS_LIST_ENTRIES
-  });
+  }, { status_list_id: id, max_index: String(STATUS_LIST_ENTRIES) });
   owned(await readBack(ctx, path));
   console.log(`certnet:register: ${org}: created ${id} (maxIndex ${STATUS_LIST_ENTRIES}), owned by ${account.address}`);
 }

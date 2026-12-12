@@ -306,7 +306,7 @@ export class CertNetStatusQueue implements OnModuleInit, OnModuleDestroy {
     const id = encodeURIComponent(job.statusListId);
     const [method, path, body, message, fields] =
       job.kind === 'create_list'
-        ? (['POST', '/v1/credential-statuses', { statusListId: job.statusListId, maxIndex: CERTNET_LIST_ENTRIES }, 'MsgCreateStatusList', { status_list_id: job.statusListId }] as const)
+        ? (['POST', '/v1/credential-statuses', { statusListId: job.statusListId, maxIndex: CERTNET_LIST_ENTRIES }, 'MsgCreateStatusList', { status_list_id: job.statusListId, max_index: String(CERTNET_LIST_ENTRIES) }] as const)
         : ([
             'PUT',
             `/v1/credential-statuses/${id}/entries`,

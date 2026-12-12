@@ -18,9 +18,9 @@
 // for the messages in CERTNET_MESSAGES only: their field numbers were read on 11/12/2026 from the
 // chain's own CLI (`certnetd tx encode` on certnet-testnet-1, then decoding the bytes), all fields
 // strings. Any other type, an unknown or missing field, or a non-string value is refused, never
-// guessed. The read-back after the broadcast is what checks the outcome. Known gap: the field numbers
-// of MsgCreateStatusList and MsgUpdateStatusEntry (x/credstatus) are not read yet (they need
-// `certnetd tx encode` on the chain), so their `@type` form is refused with a message saying so. Their
+// guessed. The read-back after the broadcast is what checks the outcome. The two x/credstatus messages
+// (MsgCreateStatusList, MsgUpdateStatusEntry; numbers read 12/12/2026) are signed in `@type` form only when
+// every field they carry, but the creator and empty strings, is named in `SignIntent.fields`. Their
 // protobuf-Any form is NOT signed as opaque bytes (a gateway could put another index, `revoked`, or a
 // smaller maxIndex there, and a revocation is final): only when `value` is UTF-8 JSON of an object whose
 // keys and values are exactly `SignIntent.exactJson`, written canonically as JSON.stringify writes it
@@ -80,7 +80,10 @@ export interface SignIntent {
   exactJson?: Readonly<Record<string, string | number>>;
 }
 
-/** The status-list messages of x/credstatus, whose protobuf field numbers are not known yet. */
+/** A field of a message in `@type` form: one string, a repeated string, or a uint64 sent as a decimal string. */
+type FieldKind = 'string' | 'strings' | 'uint64';
+
+/** The status-list messages of x/credstatus: a revocation is final, so every field they carry is pinned by the caller. */
 const STATUS_MESSAGES = ['MsgCreateStatusList', 'MsgUpdateStatusEntry'];
 
 const DID_IN_BYTES = /did:certnet:[A-Za-z0-9._%:-]*/g;
@@ -154,7 +157,8 @@ interface UnsignedTx {
   accountNumber: bigint;
   sequence: bigint;
   fee: { amount: Array<{ denom: string; amount: string }>; gas: bigint };
-  messages: Array<{ typeUrl: string; value: Uint8Array }>;
+  /** `encoded`: built here from the `@type` form, every field pinned by `fields`; else a caller-supplied Any. */
+  messages: Array<{ typeUrl: string; value: Uint8Array; encoded?: true }>;
 }
 
 const isObject = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v);
@@ -216,26 +220,35 @@ function checkUnsignedTx(u: unknown, address: string, fields?: SignIntent['field
  * `certnetd tx encode` on certnet-testnet-1 (11/12/2026); test/certnet-signer.test.ts holds the
  * bytes the chain produced and checks this table gives the same.
  */
-export const CERTNET_MESSAGES: Readonly<Record<string, Readonly<Record<string, readonly [number, boolean]>>>> = {
+export const CERTNET_MESSAGES: Readonly<Record<string, Readonly<Record<string, readonly [number, FieldKind]>>>> = {
   '/certnet.did.v1.MsgCreateDid': {
-    creator: [1, false], did: [2, false], key_fragment: [3, false], jwk_kty: [4, false], jwk_crv: [5, false], jwk_x: [6, false], jwk_y: [7, false]
+    creator: [1, 'string'], did: [2, 'string'], key_fragment: [3, 'string'], jwk_kty: [4, 'string'], jwk_crv: [5, 'string'], jwk_x: [6, 'string'], jwk_y: [7, 'string']
   },
   '/certnet.trust.v1.MsgRegisterIssuer': {
-    creator: [1, false], issuer_did: [2, false], scopes: [3, true], vc_types: [4, true], accrediting_body_id: [5, false],
-    accrediting_body_name: [6, false], display_name: [7, false], valid_from: [8, false], valid_until: [9, false]
+    creator: [1, 'string'], issuer_did: [2, 'string'], scopes: [3, 'strings'], vc_types: [4, 'strings'], accrediting_body_id: [5, 'string'],
+    accrediting_body_name: [6, 'string'], display_name: [7, 'string'], valid_from: [8, 'string'], valid_until: [9, 'string']
+  },
+  // Read 12/12/2026 the same way (`certnetd tx credstatus … --generate-only`, then `certnetd tx encode`): the numbers are
+  // uint64 varints sent as decimal JSON strings; `status` is a string ("valid" | "suspended" | "revoked").
+  '/certnet.credstatus.v1.MsgCreateStatusList': { creator: [1, 'string'], status_list_id: [2, 'string'], max_index: [3, 'uint64'] },
+  '/certnet.credstatus.v1.MsgUpdateStatusEntry': {
+    creator: [1, 'string'], status_list_id: [2, 'string'], index: [3, 'uint64'], status: [4, 'string'], reason: [5, 'string']
   }
 };
 
 /** A message in the gateway's `@type` JSON form, encoded as the chain does, or UnsignedTxRefused. */
-function encodeCertNetMessage(m: Record<string, unknown>, i: number, fields?: SignIntent['fields']): { typeUrl: string; value: Uint8Array } {
+function encodeCertNetMessage(m: Record<string, unknown>, i: number, fields?: SignIntent['fields']): { typeUrl: string; value: Uint8Array; encoded: true } {
   const typeUrl = m['@type'];
   const layout = typeof typeUrl === 'string' && Object.hasOwn(CERTNET_MESSAGES, typeUrl) ? CERTNET_MESSAGES[typeUrl] : undefined;
   const name = typeof typeUrl === 'string' ? typeUrl.slice(typeUrl.lastIndexOf('.') + 1) : '';
 
-  if (!layout && STATUS_MESSAGES.includes(name)) {
-    throw new UnsignedTxRefused(
-      `messages[${i}] is ${name} in @type JSON form, which this signer cannot encode yet: the protobuf field numbers of ${name} are not known (they need \`certnetd tx encode\` on the CertNet chain); only its protobuf-Any form { typeUrl, value } is signed`
-    );
+  // A status message carries no field the caller did not name, except its creator (the signing account, checked
+  // through `contains`) and empty strings (which encode to nothing): no other index, status, list or size slips in.
+  if (layout && STATUS_MESSAGES.includes(name)) {
+    for (const [field, v] of Object.entries(m)) {
+      if (field === '@type' || field === 'creator' || v === '' || Object.hasOwn(fields ?? {}, field)) continue;
+      throw new UnsignedTxRefused(`messages[${i}].${field} is not named in the intent's fields (every field of ${name} must be)`);
+    }
   }
 
   // Exactly what the caller means to write, before anything is encoded.
@@ -254,7 +267,15 @@ function encodeCertNetMessage(m: Record<string, unknown>, i: number, fields?: Si
 
     if (!field) throw new UnsignedTxRefused(`messages[${i}] (${typeUrl}) has the unknown field ${JSON.stringify(name)}`);
 
-    const [no, repeated] = field;
+    const [no, kind] = field;
+
+    if (kind === 'uint64') {
+      // Zero is omitted (proto3), as the chain writes it.
+      parts.push([no, uintField(no, uint64(v, `messages[${i}].${name}`))]);
+      continue;
+    }
+
+    const repeated = kind === 'strings';
     const values = repeated ? v : [v];
 
     if (!Array.isArray(values) || values.some((s) => typeof s !== 'string')) throw new UnsignedTxRefused(`messages[${i}].${name} is not ${repeated ? 'a list of strings' : 'a string'}`);
@@ -267,7 +288,7 @@ function encodeCertNetMessage(m: Record<string, unknown>, i: number, fields?: Si
   // Field-number order, entries of a repeated field in their order (stable sort), as the chain writes them.
   parts.sort((a, b) => a[0] - b[0]);
 
-  return { typeUrl: typeUrl as string, value: message(...parts.map(([, bytes]) => bytes)) };
+  return { typeUrl: typeUrl as string, value: message(...parts.map(([, bytes]) => bytes)), encoded: true };
 }
 
 /** A status message's Any bytes: exactly `intent.exactJson` as canonical UTF-8 JSON, else UnsignedTxRefused. */
@@ -304,14 +325,14 @@ function checkIntent(tx: UnsignedTx, intent: SignIntent): UnsignedTx {
   if (!intent.chainId || tx.chainId !== intent.chainId) throw new UnsignedTxRefused(`chainId ${JSON.stringify(tx.chainId)} is not the configured CERTNET_CHAIN_ID ${JSON.stringify(intent.chainId)}`);
   if (tx.messages.length !== 1) throw new UnsignedTxRefused(`the transaction has ${tx.messages.length} messages; exactly one (${intent.message}) is signed`);
 
-  const [{ typeUrl, value }] = tx.messages as [UnsignedTx['messages'][number]];
+  const [{ typeUrl, value, encoded }] = tx.messages as [UnsignedTx['messages'][number]];
 
   if (!typeUrlPattern(intent.message).test(typeUrl)) throw new UnsignedTxRefused(`the message type ${JSON.stringify(typeUrl)} is not CertNet's ${intent.message}`);
 
   const bytes = Buffer.from(value);
 
-  // Only the `@type` form has a layout for these, and it is refused above; so this is the Any form.
-  if (STATUS_MESSAGES.includes(intent.message)) checkExactJson(bytes, intent);
+  // The `@type` form was pinned field by field while encoding; a caller-supplied Any must be exactly intent.exactJson.
+  if (STATUS_MESSAGES.includes(intent.message) && !encoded) checkExactJson(bytes, intent);
 
   for (const expected of intent.contains) {
     if (!bytes.includes(Buffer.from(expected, 'utf8'))) throw new UnsignedTxRefused(`the ${intent.message} message does not contain ${expected}`);

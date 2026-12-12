@@ -314,19 +314,39 @@ describe('signer: the status-list intents (ADR-0020 addendum 2026-12-12)', () =>
     refuses(unsigned({ messages: [any(UPDATE, statusValue({ index: 7, status: 'suspended' })), any('/cosmos.bank.v1beta1.MsgSend')] }), update, /2 messages; exactly one \(MsgUpdateStatusEntry\)/, 'an extra message');
   });
 
-  it('their @type form is refused, naming the gap: field numbers unknown until `certnetd tx encode`', () => {
-    for (const [m, intent] of [
-      [{ '@type': '/certnet.credstatus.v1.MsgCreateStatusList', creator: LOCALNET_TEST_ADDRESS, status_list_id: ID }, create],
-      [{ '@type': '/certnet.credstatus.v1.MsgUpdateStatusEntry', creator: LOCALNET_TEST_ADDRESS, status_list_id: ID, index: '7', status: 'revoked' }, update]
-    ] as const) {
-      const name = intent.message;
+  // The chain's own encoding (certnetd tx credstatus … --generate-only, then certnetd tx encode, certnet-testnet-1, 12/12/2026).
+  const CHAIN_CREATOR = 'certnet1wtccxuxr9p6xt237uxahx5p0pyw9eegk6v98ta';
+  const CHAIN_CREATE = { '@type': '/certnet.credstatus.v1.MsgCreateStatusList', creator: CHAIN_CREATOR, status_list_id: 'sl-probe-AA', max_index: '1000' };
+  const CHAIN_CREATE_TX = 'CnAKbgoqL2NlcnRuZXQuY3JlZHN0YXR1cy52MS5Nc2dDcmVhdGVTdGF0dXNMaXN0EkAKLmNlcnRuZXQxd3RjY3h1eHI5cDZ4dDIzN3V4YWh4NXAwcHl3OWVlZ2s2djk4dGESC3NsLXByb2JlLUFBGOgHEgYSBBDAmgw=';
+  const CHAIN_UPDATE = { '@type': '/certnet.credstatus.v1.MsgUpdateStatusEntry', creator: CHAIN_CREATOR, status_list_id: 'sl-probe-BB', index: '7', status: 'revoked', reason: '' };
+  const CHAIN_UPDATE_TX = 'CnkKdworL2NlcnRuZXQuY3JlZHN0YXR1cy52MS5Nc2dVcGRhdGVTdGF0dXNFbnRyeRJICi5jZXJ0bmV0MXd0Y2N4dXhyOXA2eHQyMzd1eGFoeDVwMHB5dzllZWdrNnY5OHRhEgtzbC1wcm9iZS1CQhgHIgdyZXZva2VkEgYSBBDAmgw=';
+  const chainCreate: SignIntent = { chainId: 'certnet-fake-local', message: 'MsgCreateStatusList', contains: ['sl-probe-AA'], fields: { status_list_id: 'sl-probe-AA', max_index: '1000' } };
+  const chainUpdate: SignIntent = { chainId: 'certnet-fake-local', message: 'MsgUpdateStatusEntry', contains: ['sl-probe-BB'], fields: { status_list_id: 'sl-probe-BB', index: '7', status: 'revoked' } };
+  const bodyOf = (b64: string) => {
+    const b = Buffer.from(b64, 'base64');
+    let o = 1, len = 0, shift = 0, c: number;
+    do { c = b[o++]!; len += (c & 0x7f) * 2 ** shift; shift += 7; } while (c & 0x80);
+    assert.equal(b[0], 0x0a);
+    return b.subarray(o, o + len).toString('base64');
+  };
 
-      refuses(
-        unsigned({ messages: [m] }),
-        intent,
-        new RegExp(`is ${name} in @type JSON form, which this signer cannot encode yet: the protobuf field numbers of ${name} are not known \\(they need \`certnetd tx encode\` on the CertNet chain\\)`),
-        m['@type']
-      );
+  it('their @type form is signed into exactly the TxBody the chain encodes (numbers as varints, an empty reason omitted)', () => {
+    assert.equal(bodyOf(account().signTx(unsigned({ messages: [CHAIN_CREATE] }), chainCreate)), bodyOf(CHAIN_CREATE_TX));
+    assert.equal(bodyOf(account().signTx(unsigned({ messages: [CHAIN_UPDATE] }), chainUpdate)), bodyOf(CHAIN_UPDATE_TX));
+  });
+
+  it('their @type form is refused when a field is not pinned by the intent, differs from it, or a number is not a uint64 string', () => {
+    for (const [m, intent, re] of [
+      [{ ...CHAIN_CREATE, max_index: '1' }, chainCreate, /max_index is not "1000"/],
+      [CHAIN_CREATE, { ...chainCreate, fields: { status_list_id: 'sl-probe-AA' } }, /max_index is not named in the intent's fields/],
+      [{ ...CHAIN_UPDATE, index: '8' }, chainUpdate, /index is not "7"/],
+      [{ ...CHAIN_UPDATE, status: 'suspended' }, chainUpdate, /status is not "revoked"/],
+      [{ ...CHAIN_UPDATE, reason: 'x' }, chainUpdate, /reason is not named in the intent's fields/],
+      [{ ...CHAIN_UPDATE, index: 7 }, { ...chainUpdate, fields: { status_list_id: 'sl-probe-BB', status: 'revoked', index: 7 as unknown as string } }, /index is not a uint64 decimal string/],
+      [{ ...CHAIN_UPDATE, index: '-1' }, { ...chainUpdate, fields: { status_list_id: 'sl-probe-BB', status: 'revoked', index: '-1' } }, /index is not a uint64 decimal string/],
+      [(({ status: _s, ...rest }) => rest)(CHAIN_UPDATE), { ...chainUpdate, fields: { status_list_id: 'sl-probe-BB', index: '7' } }, /has no status/]
+    ] as const) {
+      assert.throws(() => account().signTx(unsigned({ messages: [m] }), intent as SignIntent), (e: Error) => e instanceof UnsignedTxRefused && re.test(e.message), JSON.stringify(m));
     }
   });
 
