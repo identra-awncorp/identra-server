@@ -237,9 +237,14 @@ export const CERTNET_MESSAGES: Readonly<Record<string, Readonly<Record<string, r
 };
 
 /** A message in the gateway's `@type` JSON form, encoded as the chain does, or UnsignedTxRefused. */
-function encodeCertNetMessage(m: Record<string, unknown>, i: number, fields?: SignIntent['fields']): { typeUrl: string; value: Uint8Array; encoded: true } {
-  const typeUrl = m['@type'];
+function encodeCertNetMessage(raw: Record<string, unknown>, i: number, fields?: SignIntent['fields']): { typeUrl: string; value: Uint8Array; encoded: true } {
+  const typeUrl = raw['@type'];
   const layout = typeof typeUrl === 'string' && Object.hasOwn(CERTNET_MESSAGES, typeUrl) ? CERTNET_MESSAGES[typeUrl] : undefined;
+  // The gateway writes a uint64 as a JSON number (certnetd as a decimal string): an exact one (a non-negative safe
+  // integer) is read as its decimal string; any other number stays a number and is refused below.
+  const m = Object.fromEntries(
+    Object.entries(raw).map(([k, v]) => [k, layout?.[k]?.[1] === 'uint64' && Number.isSafeInteger(v) && (v as number) >= 0 ? String(v) : v])
+  );
   const name = typeof typeUrl === 'string' ? typeUrl.slice(typeUrl.lastIndexOf('.') + 1) : '';
 
   // A status message carries no field the caller did not name, except its creator (the signing account, checked

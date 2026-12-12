@@ -333,16 +333,22 @@ describe('signer: the status-list intents (ADR-0020 addendum 2026-12-12)', () =>
   it('their @type form is signed into exactly the TxBody the chain encodes (numbers as varints, an empty reason omitted)', () => {
     assert.equal(bodyOf(account().signTx(unsigned({ messages: [CHAIN_CREATE] }), chainCreate)), bodyOf(CHAIN_CREATE_TX));
     assert.equal(bodyOf(account().signTx(unsigned({ messages: [CHAIN_UPDATE] }), chainUpdate)), bodyOf(CHAIN_UPDATE_TX));
+    // The gateway writes the numbers as JSON numbers (its Prepare answer, 12/12/2026): the same bytes.
+    assert.equal(bodyOf(account().signTx(unsigned({ messages: [{ ...CHAIN_CREATE, max_index: 1000 }] }), chainCreate)), bodyOf(CHAIN_CREATE_TX));
+    assert.equal(bodyOf(account().signTx(unsigned({ messages: [{ ...CHAIN_UPDATE, index: 7 }] }), chainUpdate)), bodyOf(CHAIN_UPDATE_TX));
   });
 
-  it('their @type form is refused when a field is not pinned by the intent, differs from it, or a number is not a uint64 string', () => {
+  it('their @type form is refused when a field is not pinned by the intent, differs from it, or a number is not an exact uint64', () => {
     for (const [m, intent, re] of [
       [{ ...CHAIN_CREATE, max_index: '1' }, chainCreate, /max_index is not "1000"/],
       [CHAIN_CREATE, { ...chainCreate, fields: { status_list_id: 'sl-probe-AA' } }, /max_index is not named in the intent's fields/],
       [{ ...CHAIN_UPDATE, index: '8' }, chainUpdate, /index is not "7"/],
       [{ ...CHAIN_UPDATE, status: 'suspended' }, chainUpdate, /status is not "revoked"/],
       [{ ...CHAIN_UPDATE, reason: 'x' }, chainUpdate, /reason is not named in the intent's fields/],
-      [{ ...CHAIN_UPDATE, index: 7 }, { ...chainUpdate, fields: { status_list_id: 'sl-probe-BB', status: 'revoked', index: 7 as unknown as string } }, /index is not a uint64 decimal string/],
+      [{ ...CHAIN_UPDATE, index: 7.5 }, chainUpdate, /index is not "7"/],
+      [{ ...CHAIN_UPDATE, index: -7 }, chainUpdate, /index is not "7"/],
+      [{ ...CHAIN_UPDATE, index: 2 ** 53 }, { ...chainUpdate, fields: { ...chainUpdate.fields, index: String(2 ** 53) } }, /index is not "9007199254740992"/],
+      [{ ...CHAIN_UPDATE, index: 2 ** 64 }, { ...chainUpdate, fields: { status_list_id: 'sl-probe-BB', status: 'revoked' } }, /index is not named in the intent's fields/],
       [{ ...CHAIN_UPDATE, index: '-1' }, { ...chainUpdate, fields: { status_list_id: 'sl-probe-BB', status: 'revoked', index: '-1' } }, /index is not a uint64 decimal string/],
       [(({ status: _s, ...rest }) => rest)(CHAIN_UPDATE), { ...chainUpdate, fields: { status_list_id: 'sl-probe-BB', index: '7' } }, /has no status/]
     ] as const) {
